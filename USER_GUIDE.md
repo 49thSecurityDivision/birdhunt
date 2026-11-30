@@ -64,8 +64,8 @@ flowchart TD
 ### Minute 0:00 – 0:01 | Drop In & Clone
 Sit down at the Jumpbox terminal, open your shell, and pull down your pre-approved repository:
 ```bash
-git clone <YOUR_COMPETITION_REPO_URL> BirdHunt
-cd BirdHunt
+git clone -b matt-kit https://github.com/49thSecurityDivision/birdhunt.git
+cd birdhunt
 chmod +x lay_egg.sh hatch_egg.sh bake_egg.sh crack_egg.sh egg_candler.sh SCRIPTS/*.sh SCRIPTS/*.py
 ```
 
