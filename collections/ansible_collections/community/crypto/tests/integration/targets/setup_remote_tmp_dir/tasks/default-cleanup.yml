@@ -1,0 +1,20 @@
+---
+# Copyright (c) Ansible Project
+# GNU General Public License v3.0+ (see LICENSES/GPL-3.0-or-later.txt or https://www.gnu.org/licenses/gpl-3.0.txt)
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+- name: delete temporary directory
+  ansible.builtin.file:
+    path: "{{ remote_tmp_dir }}"
+    state: absent
+  ignore_errors: true
+  no_log: true
+  register: delete_temporary_directory
+  listen: delete temporary directory
+
+- name: delete temporary directory again
+  ansible.builtin.file:
+    path: "{{ remote_tmp_dir }}"
+    state: absent
+  when: delete_temporary_directory is failed
+  listen: delete temporary directory
