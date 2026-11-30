@@ -34,55 +34,189 @@
         is_domain_controller: "{{ domain_role_result.output[0] | int in [4, 5] }}"
 
   tasks:
-    - name: Skip Domain Controllers to prevent domain-wide credential alteration
-      ansible.builtin.meta: end_host
-      when: is_domain_controller
+    # =========================================================================
+    # BRANCH 1: DOMAIN CONTROLLERS (ACTIVE DIRECTORY CREDENTIAL ROTATION)
+    # =========================================================================
+    - name: Active Directory Credential Rotation Block
+      when:
+        - is_domain_controller
+        - rotate_ad | default(true) | bool
+      tags:
+        - ad
+        - ad_passwords
+      block:
+        - name: Ensure local credentials directory exists on jumpbox
+          ansible.builtin.file:
+            path: "{{ playbook_dir }}/../credentials"
+            state: directory
+            mode: "0700"
+          delegate_to: localhost
+          run_once: true
 
-    - name: Disable built-in Guest account
-      ansible.windows.win_user:
-        name: Guest
-        account_disabled: true
-        state: present
+        - name: Rotate Active Directory User Passwords via PowerShell
+          ansible.windows.win_powershell:
+            script: |
+              $ErrorActionPreference = 'Stop'
+              Import-Module ActiveDirectory
 
-    - name: Enumerate active non-system local users (excluding Administrator)
-      ansible.windows.win_powershell:
-        script: |
-          $systemAccounts = @('Guest', 'DefaultAccount', 'WDAGUtilityAccount', 'Administrator')
-          Get-LocalUser | 
-            Where-Object { 
-              $_.Enabled -eq $true -and 
-              $_.Name -notin $systemAccounts 
-            } | 
-            Select-Object -ExpandProperty Name
-      register: discovered_users
+              $seed = "{{ seed_val }}"
+              $suffix = "{{ complexity_suffix }}"
+              $domainObj = Get-ADDomain
+              $domainName = $domainObj.NetBIOSName
 
-    - name: Rotate passwords for discovered local accounts
-      ansible.windows.win_user:
-        name: "{{ item }}"
-        password: "{{ ((item ~ inventory_hostname ~ seed_val) | hash('sha256')) ~ complexity_suffix }}"
-        password_never_expires: true
-        state: present
-        update_password: always
-      loop: "{{ discovered_users.output | default([]) }}"
-      no_log: true
+              # Whitelisted accounts from inventory or extra-vars
+              $whitelist = @({{ (whitelist | default([])) | map('to_json') | join(',') }})
+              $skipAccounts = @('krbtgt', 'Guest', 'DefaultAccount') + $whitelist
 
-    - name: Precompute new Administrator password
-      ansible.builtin.set_fact:
-        new_admin_pass: "{{ (('administrator' ~ inventory_hostname ~ seed_val) | hash('sha256')) ~ complexity_suffix }}"
+              # Find enabled, non-computer, non-machine accounts not in whitelist
+              $adUsers = Get-ADUser -Filter 'Enabled -eq $true' -Properties SamAccountName, ServicePrincipalNames, PasswordNeverExpires, CannotChangePassword |
+                Where-Object {
+                  $_.ObjectClass -ne 'computer' -and
+                  $_.SamAccountName -notmatch '\$$' -and
+                  $_.SamAccountName -notin $skipAccounts
+                }
 
-    - name: Rotate local Administrator password
-      ansible.windows.win_user:
-        name: administrator
-        password: "{{ new_admin_pass }}"
-        password_never_expires: true
-        state: present
-        update_password: always
-      no_log: true
+              $rotated = @()
+              $skipped = @()
 
-    - name: Update Ansible session password in-memory
-      ansible.builtin.set_fact:
-        ansible_password: "{{ new_admin_pass }}"
-      no_log: true
+              foreach ($u in $adUsers) {
+                $uname = $u.SamAccountName
+
+                # Protect service accounts with SPNs (e.g. MSSQL, Web services) to prevent breaking Kerberos
+                if ($u.ServicePrincipalNames -and $u.ServicePrincipalNames.Count -gt 0) {
+                  $skipped += [pscustomobject]@{
+                    Username = $uname
+                    Reason = "Protected: Has ServicePrincipalName (SPN)"
+                  }
+                  continue
+                }
+
+                # Deterministic password derivation matching BirdHunt standard
+                $toHash = [System.Text.Encoding]::UTF8.GetBytes("$uname$domainName$seed")
+                $hasher = [System.Security.Cryptography.SHA256]::Create()
+                $hashBytes = $hasher.ComputeHash($toHash)
+                $hashHex = ([System.BitConverter]::ToString($hashBytes) -replace '-').ToLower()
+                $newPass = $hashHex.Substring(0, 20) + $suffix
+
+                try {
+                  $secPass = ConvertTo-SecureString $newPass -AsPlainText -Force
+                  Set-ADAccountPassword -Identity $uname -NewPassword $secPass -Reset -ErrorAction Stop
+                  Set-ADUser -Identity $uname -PasswordNeverExpires $true -CannotChangePassword $false -ErrorAction Stop
+                  
+                  $rotated += [pscustomobject]@{
+                    Username = $uname
+                    Password = $newPass
+                    Status = "Rotated"
+                  }
+                } catch {
+                  $skipped += [pscustomobject]@{
+                    Username = $uname
+                    Reason = $_.Exception.Message
+                  }
+                }
+              }
+
+              [pscustomobject]@{
+                Domain = $domainName
+                RotatedUsers = $rotated
+                SkippedUsers = $skipped
+                TotalRotated = $rotated.Count
+                TotalSkipped = $skipped.Count
+              } | ConvertTo-Json -Depth 4
+          register: ad_rotation_raw
+          no_log: true
+
+        - name: Parse Active Directory rotation report
+          ansible.builtin.set_fact:
+            ad_report: "{{ ad_rotation_raw.output[0] | from_json }}"
+          when:
+            - ad_rotation_raw is defined
+            - ad_rotation_raw.output is defined
+            - ad_rotation_raw.output | length > 0
+
+        - name: Display Active Directory Rotation Summary
+          ansible.builtin.debug:
+            msg: >-
+              Active Directory ({{ ad_report.Domain }}): Successfully rotated {{ ad_report.TotalRotated }} AD user accounts.
+              Skipped {{ ad_report.TotalSkipped }} protected / SPN / whitelisted accounts.
+          when: ad_report is defined
+
+        - name: Save Rotated Active Directory Credentials Log on Jumpbox
+          ansible.builtin.copy:
+            content: |
+              Domain,Username,Password,Status
+              {% for u in (ad_report.RotatedUsers | default([])) %}
+              {{ ad_report.Domain }},{{ u.Username }},{{ u.Password }},{{ u.Status }}
+              {% endfor %}
+            dest: "{{ playbook_dir }}/../credentials/ad_credentials_{{ inventory_hostname }}.csv"
+            mode: "0600"
+          delegate_to: localhost
+          when:
+            - ad_report is defined
+            - (ad_report.RotatedUsers | default([])) | length > 0
+
+        - name: Update Ansible session password in-memory if Administrator was rotated
+          ansible.builtin.set_fact:
+            ansible_password: "{{ (item.Password) }}"
+          loop: "{{ ad_report.RotatedUsers | default([]) }}"
+          when:
+            - ad_report is defined
+            - item.Username | lower == 'administrator'
+          no_log: true
+
+    # =========================================================================
+    # BRANCH 2: MEMBER SERVERS & STANDALONE NODES (LOCAL CREDENTIAL ROTATION)
+    # =========================================================================
+    - name: Local Windows Account Rotation Block
+      when: not is_domain_controller
+      tags:
+        - local_passwords
+      block:
+        - name: Disable built-in Guest account
+          ansible.windows.win_user:
+            name: Guest
+            account_disabled: true
+            state: present
+
+        - name: Enumerate active non-system local users (excluding Administrator)
+          ansible.windows.win_powershell:
+            script: |
+              $systemAccounts = @('Guest', 'DefaultAccount', 'WDAGUtilityAccount', 'Administrator')
+              Get-LocalUser | 
+                Where-Object { 
+                  $_.Enabled -eq $true -and 
+                  $_.Name -notin $systemAccounts 
+                } | 
+                Select-Object -ExpandProperty Name
+          register: discovered_users
+
+        - name: Rotate passwords for discovered local accounts
+          ansible.windows.win_user:
+            name: "{{ item }}"
+            password: "{{ ((item ~ inventory_hostname ~ seed_val) | hash('sha256')) ~ complexity_suffix }}"
+            password_never_expires: true
+            state: present
+            update_password: always
+          loop: "{{ discovered_users.output | default([]) }}"
+          no_log: true
+
+        - name: Precompute new Administrator password
+          ansible.builtin.set_fact:
+            new_admin_pass: "{{ (('administrator' ~ inventory_hostname ~ seed_val) | hash('sha256')) ~ complexity_suffix }}"
+
+        - name: Rotate local Administrator password
+          ansible.windows.win_user:
+            name: administrator
+            password: "{{ new_admin_pass }}"
+            password_never_expires: true
+            state: present
+            update_password: always
+          no_log: true
+
+        - name: Update Ansible session password in-memory
+          ansible.builtin.set_fact:
+            ansible_password: "{{ new_admin_pass }}"
+          no_log: true
 
 
 # =============================================================================

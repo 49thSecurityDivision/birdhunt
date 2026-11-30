@@ -58,7 +58,7 @@ ansible-playbook playbooks/birdshot.yml -e "seed_val=CCDC2026SecureSeed!"
 | **Phase 1: Network Map** | `snipe.yml` | `ansible-playbook playbooks/snipe.yml` | `./crack_egg.sh playbooks/snipe.yml` |
 | **Phase 2A: Linux Audit & Passwords** | `quail.yml` | `ansible-playbook playbooks/quail.yml` *(interactive)* | `./crack_egg.sh playbooks/quail.yml` |
 | **Interactive Linux Auditor** | `candled_egg.py` | `./egg_candler.sh` | `./crack_egg.sh ./egg_candler.sh` |
-| **Phase 2B: Windows Passwords** | `turkey.yml` | `ansible-playbook playbooks/turkey.yml -e "seed_val=..."` | `./crack_egg.sh playbooks/turkey.yml -e "seed_val=..."` |
+| **Phase 2B: Windows & AD Passwords** | `turkey.yml` | `ansible-playbook playbooks/turkey.yml -e "seed_val=..."` | `./crack_egg.sh playbooks/turkey.yml -e "seed_val=..."` |
 | **Phase 3A: Windows Tools** | `partridge.yml` | `ansible-playbook playbooks/partridge.yml` | `./crack_egg.sh playbooks/partridge.yml` |
 | **Phase 3B: Linux Tools** | `pheasant.yml` | `ansible-playbook playbooks/pheasant.yml` | `./crack_egg.sh playbooks/pheasant.yml` |
 | **Phase 4: Wazuh SIEM & Sysmon** | `guineafowl.yml` | `ansible-playbook playbooks/guineafowl.yml` | `./crack_egg.sh playbooks/guineafowl.yml` |
@@ -91,7 +91,7 @@ BirdHunt/
 │   ├── bird_shot.yml              # Symlink alias to birdshot.yml
 │   ├── snipe.yml                  # [Snipe] Network mapping & connection topology
 │   ├── quail.yml                  # [Quail] Linux account audit, unshadow, UID 0 kill, rotation
-│   ├── turkey.yml                 # [Turkey] Deterministic Windows local account rotation
+│   ├── turkey.yml                 # [Turkey] Deterministic Windows local & Active Directory account rotation
 │   ├── partridge.yml              # [Partridge] Windows defensive tooling (Sysinternals, Malwarebytes)
 │   ├── pheasant.yml               # [Pheasant] Linux incident response tooling, triage & integrity
 │   ├── guineafowl.yml             # [Guineafowl] Air-gapped Wazuh Manager, Agent & Sysmon

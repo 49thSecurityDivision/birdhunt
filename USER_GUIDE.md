@@ -174,14 +174,23 @@ ansible-playbook playbooks/quail.yml -e "seed_val=${SEED} interactive=false"
   - Automatically updates `nest.yaml` with rotated passwords, blacklist, and whitelist.
 - **Verification & Safety Backups**: Creates safety backups in `/root/birdhunt_backups/`, neutralizes any remaining rogue UID 0 backdoors, and synchronizes `ansible_password` in memory.
 
-#### Step 2B: Windows Lockdown ([`turkey.yml`](file:///Users/matt/Desktop/BirdHunt/playbooks/turkey.yml))
+#### Step 2B: Windows & Active Directory Lockdown ([`turkey.yml`](file:///Users/matt/Desktop/BirdHunt/playbooks/turkey.yml))
 ```bash
 ansible-playbook playbooks/turkey.yml -e "seed_val=${SEED}"
+
+# Or target Active Directory Domain Controllers exclusively:
+ansible-playbook playbooks/turkey.yml -e "seed_val=${SEED}" --tags ad
 ```
-- **Domain Controller Safeguard**: Automatically queries `Win32_ComputerSystem.DomainRole`. If the host is a Domain Controller (Role 4 or 5), it **aborts execution on that host** to prevent breaking Active Directory replication or domain-wide lockouts.
-- **Disables Built-in Guest**: Shuts down the default `Guest` account.
-- **Rotates Discovered Local Users**: Enumerates enabled non-system accounts and updates passwords using deterministic SHA-256 + complexity suffix (`B@LL5`).
-- **Rotates Local Administrator**: Sets the new Administrator password and updates `ansible_password` in memory.
+- **Automatic Domain Controller Role Detection**: Automatically evaluates `Win32_ComputerSystem.DomainRole`.
+- **Domain Controllers (Active Directory Rotation)**:
+  - Evaluates enabled domain accounts using the native `ActiveDirectory` PowerShell module on the DC.
+  - **Service & Scoring Safeguards**: Automatically skips `krbtgt` (critical Kerberos master key), machine accounts (`*$`), service accounts with Service Principal Names (`SPNs`), and accounts listed in `whitelist` (e.g. `scoreuser`).
+  - **Deterministic Rotation**: Sets high-entropy passwords (`SHA256(username + domain + seed)[:20] + "B@LL5"`).
+  - **Credential Export**: Automatically outputs an exported CSV of all rotated domain accounts to `credentials/ad_credentials_<DC>.csv` on the Jumpbox.
+- **Member Servers & Workstations (Local Account Rotation)**:
+  - Disables built-in `Guest` account.
+  - Enumerates enabled non-system local accounts and deterministically rotates passwords.
+  - Rotates local `Administrator` and updates `ansible_password` in memory.
 
 ---
 
