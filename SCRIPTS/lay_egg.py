@@ -85,6 +85,44 @@ def find_repo_root():
 
 
 # =============================================================================
+# WINDOWS DOMAIN & INVENTORY HELPERS
+# =============================================================================
+def normalize_domain(domain):
+    """Normalize domain string; treats 'none'/'local'/'workgroup' as empty."""
+    d = (domain or "").strip()
+    if d.lower() in ("", "none", "local", "workgroup", "-"):
+        return ""
+    return d
+
+
+def format_win_user(username, domain):
+    """Format Windows login username with domain if provided."""
+    d = normalize_domain(domain)
+    u = (username or "").strip()
+    if not d or "\\" in u or "@" in u:
+        return u
+    if "." in d:
+        return f"{u}@{d}"
+    return f"{d}\\{u}"
+
+
+def build_host_entry(ip, port, user, password, whitelist, domain=""):
+    """Build a host dictionary for nest.yaml."""
+    entry = {
+        "ansible_host": ip,
+        "ansible_port": port,
+        "ansible_user": user,
+        "ansible_password": password,
+        "blacklist": [],
+        "whitelist": whitelist,
+        "user_passwords": {user: password} if password else {},
+    }
+    if domain:
+        entry["domain"] = domain
+    return entry
+
+
+# =============================================================================
 # MAIN INVENTORY WIZARD
 # =============================================================================
 def main():
@@ -109,6 +147,9 @@ def main():
     linux_port = int(prompt("Default Linux SSH port", default="22"))
 
     print_ui("")
+    win_domain = normalize_domain(
+        prompt("Default Windows domain (e.g. CORP or corp.local - leave blank for local)", default="")
+    )
     win_user = prompt("Default Windows username", default="administrator")
     win_pass = prompt_secret("Default Windows password", default="")
     win_port = int(prompt("Default Windows WinRM port", default="5985"))
@@ -132,7 +173,7 @@ def main():
         print_ui("Paste your hosts below. Supported formats per line:")
         print_ui("  hostname, ip, os (e.g. 'web01, 192.168.1.10, linux')")
         print_ui("  hostname, ip, os, password (e.g. 'dc01, 192.168.1.20, windows, Secret123')")
-        print_ui("  hostname, ip, os, password, whitelist_accounts (e.g. 'db01, 192.168.1.11, linux, pass, serveradmin:scoreuser')")
+        print_ui("  hostname, ip, os, password, whitelist, [domain] (e.g. 'dc01, 192.168.1.20, windows, Secret123, scoreuser, CORP')")
         print_ui("Enter an empty line when finished pasting:")
         print_ui("-----------------------------------------------------------------------")
 
@@ -142,41 +183,30 @@ def main():
             if not line or not line.strip():
                 break
             line = line.strip()
-            parts = [p.strip() for p in line.split(",") if p.strip()]
-            if len(parts) < 2:
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2 or not parts[0] or not parts[1]:
                 continue
             hname = parts[0]
             ip = parts[1]
-            os_type = parts[2].lower() if len(parts) > 2 else "linux"
+            os_type = parts[2].lower() if len(parts) > 2 and parts[2] else "linux"
             custom_pwd = parts[3] if len(parts) > 3 and parts[3] else None
             wl_str = parts[4] if len(parts) > 4 and parts[4] else ""
             whitelist = [u.strip() for u in wl_str.replace(":", ",").split(",") if u.strip()]
+            custom_domain = normalize_domain(parts[5]) if len(parts) > 5 and parts[5] else win_domain
 
             if "win" in os_type:
-                h_user = win_user
                 h_pwd = custom_pwd if custom_pwd else win_pass
                 h_port = win_port
-                windows_hosts[hname] = {
-                    "ansible_host": ip,
-                    "ansible_port": h_port,
-                    "ansible_password": h_pwd,
-                    "blacklist": [],
-                    "whitelist": whitelist,
-                    "user_passwords": {h_user: h_pwd} if h_pwd else {},
-                }
-                print_ui(f"  [+] Added Windows host: {hname} ({ip}:{h_port})")
+                eff_user = format_win_user(win_user, custom_domain)
+                windows_hosts[hname] = build_host_entry(
+                    ip, h_port, eff_user, h_pwd, whitelist, domain=custom_domain
+                )
+                dom_label = custom_domain if custom_domain else "local"
+                print_ui(f"  [+] Added Windows host: {hname} ({ip}:{h_port}) | Domain: {dom_label} | User: {eff_user}")
             else:
-                h_user = linux_user
                 h_pwd = custom_pwd if custom_pwd else linux_pass
                 h_port = linux_port
-                linux_hosts[hname] = {
-                    "ansible_host": ip,
-                    "ansible_port": h_port,
-                    "ansible_password": h_pwd,
-                    "blacklist": [],
-                    "whitelist": whitelist,
-                    "user_passwords": {h_user: h_pwd} if h_pwd else {},
-                }
+                linux_hosts[hname] = build_host_entry(ip, h_port, linux_user, h_pwd, whitelist)
                 print_ui(f"  [+] Added Linux host: {hname} ({ip}:{h_port})")
 
     # Step-by-step interactive entry
@@ -206,20 +236,21 @@ def main():
 
             if is_win:
                 h_port = int(prompt(f"WinRM port for {hname}", default=str(win_port)))
+                dom_default = win_domain if win_domain else "none"
+                h_domain = normalize_domain(
+                    prompt(f"Domain for {hname} (e.g. CORP or corp.local, or 'none' for local)", default=dom_default)
+                )
                 h_user = prompt(f"Username for {hname}", default=win_user)
+                eff_user = format_win_user(h_user, h_domain)
                 h_pwd = prompt_secret(f"Password for {hname}", default=win_pass)
                 wl_input = prompt(f"Whitelisted / scored accounts for {hname} (comma-separated)", default=h_user)
                 whitelist = [u.strip() for u in wl_input.split(",") if u.strip()]
 
-                windows_hosts[hname] = {
-                    "ansible_host": ip,
-                    "ansible_port": h_port,
-                    "ansible_password": h_pwd,
-                    "blacklist": [],
-                    "whitelist": whitelist,
-                    "user_passwords": {h_user: h_pwd} if h_pwd else {},
-                }
-                print_ui(f"[✓] Added Windows host '{hname}' ({ip}:{h_port})")
+                windows_hosts[hname] = build_host_entry(
+                    ip, h_port, eff_user, h_pwd, whitelist, domain=h_domain
+                )
+                dom_label = h_domain if h_domain else "local"
+                print_ui(f"[✓] Added Windows host '{hname}' ({ip}:{h_port}) | Domain: {dom_label} | User: {eff_user}")
             else:
                 h_port = int(prompt(f"SSH port for {hname}", default=str(linux_port)))
                 h_user = prompt(f"Username for {hname}", default=linux_user)
@@ -227,14 +258,7 @@ def main():
                 wl_input = prompt(f"Whitelisted / scored accounts for {hname} (comma-separated)", default=f"{h_user}, serveradmin")
                 whitelist = [u.strip() for u in wl_input.split(",") if u.strip()]
 
-                linux_hosts[hname] = {
-                    "ansible_host": ip,
-                    "ansible_port": h_port,
-                    "ansible_password": h_pwd,
-                    "blacklist": [],
-                    "whitelist": whitelist,
-                    "user_passwords": {h_user: h_pwd} if h_pwd else {},
-                }
+                linux_hosts[hname] = build_host_entry(ip, h_port, linux_user if not h_user else h_user, h_pwd, whitelist)
                 print_ui(f"[✓] Added Linux host '{hname}' ({ip}:{h_port})")
 
             add_more = prompt("Add another host? [Y/n]", default="y")
@@ -248,10 +272,11 @@ def main():
     print_ui("=======================================================================")
     print_ui(f"Linux Hosts ({len(linux_hosts)}):")
     for hn, info in linux_hosts.items():
-        print_ui(f"  • {hn:16} | IP: {info['ansible_host']}:{info['ansible_port']:<5} | Whitelist: {info['whitelist']}")
+        print_ui(f"  • {hn:16} | IP: {info['ansible_host']}:{info['ansible_port']:<5} | User: {info.get('ansible_user', linux_user)} | Whitelist: {info['whitelist']}")
     print_ui(f"Windows Hosts ({len(windows_hosts)}):")
     for hn, info in windows_hosts.items():
-        print_ui(f"  • {hn:16} | IP: {info['ansible_host']}:{info['ansible_port']:<5} | Whitelist: {info['whitelist']}")
+        dom_label = info.get("domain") or "local"
+        print_ui(f"  • {hn:16} | IP: {info['ansible_host']}:{info['ansible_port']:<5} | Domain: {dom_label:12} | User: {info.get('ansible_user', win_user)} | Whitelist: {info['whitelist']}")
     print_ui(f"Seed: {seed_val}")
     print_ui("=======================================================================")
 
@@ -261,19 +286,23 @@ def main():
         sys.exit(0)
 
     # Build final nest.yaml dictionary
+    win_vars = {
+        "ansible_user": format_win_user(win_user, win_domain),
+        "ansible_password": win_pass,
+        "ansible_connection": "winrm",
+        "ansible_winrm_server_cert_validation": "ignore",
+        "ansible_winrm_transport": "ntlm",
+        "seed_val": seed_val,
+    }
+    if win_domain:
+        win_vars["domain"] = win_domain
+
     nest_data = {
         "all": {
             "children": {
                 "windows": {
                     "hosts": windows_hosts,
-                    "vars": {
-                        "ansible_user": win_user,
-                        "ansible_password": win_pass,
-                        "ansible_connection": "winrm",
-                        "ansible_winrm_server_cert_validation": "ignore",
-                        "ansible_winrm_transport": "ntlm",
-                        "seed_val": seed_val,
-                    },
+                    "vars": win_vars,
                 },
                 "linux": {
                     "hosts": linux_hosts,
@@ -317,16 +346,20 @@ def main():
         print_ui("[!] No remote hosts configured. Skipping connectivity ping.")
         return
 
-    run_ping = prompt(f"Execute 'ansible all -m ping' now to test connectivity across {total_hosts} hosts? [Y/n]", default="y")
+    run_ping = prompt(f"Execute connectivity check now across {total_hosts} hosts? [Y/n]", default="y")
     if run_ping.lower() in ("y", "yes", ""):
         print_ui("")
         print_ui("=======================================================================")
         print_ui("              EXECUTING ANSIBLE CONNECTIVITY PING                      ")
         print_ui("=======================================================================")
         try:
-            # Change directory to repo root so ansible.cfg is respected
-            cmd = ["ansible", "all", "-m", "ping"]
-            subprocess.run(cmd, cwd=str(repo_root))
+            if linux_hosts:
+                print_ui("[*] Pinging Linux & Jumpbox hosts (ansible linux,jumpbox -m ping)...")
+                subprocess.run(["ansible", "linux,jumpbox", "-m", "ping"], cwd=str(repo_root))
+            if windows_hosts:
+                print_ui("")
+                print_ui("[*] Pinging Windows hosts (ansible windows -m ansible.windows.win_ping)...")
+                subprocess.run(["ansible", "windows", "-m", "ansible.windows.win_ping"], cwd=str(repo_root))
         except Exception as e:
             print_ui(f"[-] Error running ansible ping: {e}")
 

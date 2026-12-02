@@ -155,13 +155,13 @@
             - ad_report is defined
             - (ad_report.RotatedUsers | default([])) | length > 0
 
-        - name: Update Ansible session password in-memory if Administrator was rotated
+        - name: Update Ansible session password in-memory if active session user was rotated
           ansible.builtin.set_fact:
-            ansible_password: "{{ (item.Password) }}"
+            ansible_password: "{{ item.Password }}"
           loop: "{{ ad_report.RotatedUsers | default([]) }}"
           when:
             - ad_report is defined
-            - item.Username | lower == 'administrator'
+            - 'item.Username | lower == ((ansible_user | default("administrator")).split("\x5c")[-1].split("@")[0] | lower)'
           no_log: true
 
     # =========================================================================
@@ -213,9 +213,13 @@
             update_password: always
           no_log: true
 
-        - name: Update Ansible session password in-memory
+        - name: Update Ansible session password in-memory (local auth only)
           ansible.builtin.set_fact:
             ansible_password: "{{ new_admin_pass }}"
+          when:
+            - (domain | default('')) | length == 0
+            - "'@' not in (ansible_user | default('administrator'))"
+            - '''\x5c'' not in (ansible_user | default(''administrator''))'
           no_log: true
 
 

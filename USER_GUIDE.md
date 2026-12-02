@@ -98,19 +98,20 @@ Launch the interactive **Lay Egg** wizard:
 *(Note: If you run `sudo ./hatch_egg.sh`, it will also automatically offer to launch `./lay_egg.sh` at the end if `nest.yaml` is empty!)*
 
 **What the wizard does**:
-1. **Global Defaults**: Prompts once for your team's default Linux password, Windows password, and rotation seed.
+1. **Global Defaults**: Prompts once for your team's default Linux password, Windows domain (optional), Windows password, and rotation seed.
 2. **Target Hosts**:
-   - **Interactive Mode**: Prompts for each host's name, IP, OS (Linux/Windows), port, and whitelisted scored accounts (e.g. `serveradmin`).
-   - **Batch Paste Mode**: Allows pasting multiple lines directly from your inject packet spreadsheet!
+   - **Interactive Mode**: Prompts for each host's name, IP, OS (Linux/Windows), Windows domain (e.g. `CORP` or `corp.local`, or `none` for local/workgroup), port, and whitelisted scored accounts (e.g. `serveradmin`). Automatically formats `ansible_user` as `DOMAIN\user` or `user@domain` when a domain is assigned.
+   - **Batch Paste Mode**: Allows pasting multiple lines directly from your inject packet spreadsheet (`hostname, ip, os, [password], [whitelist], [domain]`).
 3. **Auto-Generates `nest.yaml`**: Writes the clean, valid Ansible inventory. (A pre-populated example is preserved in `nest.example.yaml`).
-4. **Automated Ping Test**: Immediately prompts and runs `ansible all -m ping` to verify SSH and WinRM reachability across all entered hosts in real-time.
+4. **Automated Ping Test**: Immediately prompts and runs `ansible linux,jumpbox -m ping` and `ansible windows -m ansible.windows.win_ping` to verify SSH and WinRM reachability across all entered hosts in real-time.
 
 ---
 
 ### Minute 0:05 – 0:06 | The "Ping Gate" (Connection Verification)
 If you need to re-verify network and credential access to every box at any time:
 ```bash
-ansible all -m ping
+ansible linux,jumpbox -m ping
+ansible windows -m ansible.windows.win_ping
 ```
 
 - **Green (`SUCCESS`)**: Machine is connected and credentials are verified.
