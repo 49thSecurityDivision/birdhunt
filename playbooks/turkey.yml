@@ -16,6 +16,10 @@
     complexity_suffix: "B@LL5"
 
   pre_tasks:
+    - name: Mark targeted Windows hosts
+      ansible.builtin.set_fact:
+        turkey_targeted: true
+
     - name: Ensure seed_val is accessible
       ansible.builtin.assert:
         that:
@@ -32,6 +36,12 @@
     - name: Evaluate Domain Controller status
       ansible.builtin.set_fact:
         is_domain_controller: "{{ domain_role_result.output[0] | int in [4, 5] }}"
+      when:
+        - domain_role_result is defined
+        - not (domain_role_result.unreachable | default(false))
+        - not (domain_role_result.failed | default(false))
+        - domain_role_result.output is defined
+        - domain_role_result.output | length > 0
 
   tasks:
     # =========================================================================
@@ -39,7 +49,7 @@
     # =========================================================================
     - name: Active Directory Credential Rotation Block
       when:
-        - is_domain_controller
+        - is_domain_controller | default(false) | bool
         - rotate_ad | default(true) | bool
       tags:
         - ad
@@ -51,7 +61,6 @@
             state: directory
             mode: "0700"
           delegate_to: localhost
-          run_once: true
 
         - name: Rotate Active Directory User Passwords via PowerShell
           ansible.windows.win_powershell:
@@ -168,7 +177,9 @@
     # BRANCH 2: MEMBER SERVERS & STANDALONE NODES (LOCAL CREDENTIAL ROTATION)
     # =========================================================================
     - name: Local Windows Account Rotation Block
-      when: not is_domain_controller
+      when:
+        - is_domain_controller is defined
+        - not (is_domain_controller | bool)
       tags:
         - local_passwords
       block:
@@ -222,6 +233,14 @@
             - '''\x5c'' not in (ansible_user | default(''administrator''))'
           no_log: true
 
+    - name: Mark Windows host completed
+      ansible.builtin.set_fact:
+        turkey_host_ok: true
+      when:
+        - domain_role_result is defined
+        - not (domain_role_result.unreachable | default(false))
+        - not (domain_role_result.failed | default(false))
+
 
 # =============================================================================
 # PLAY 2: RECAP & OPERATOR ALERT FOR TIMED OUT / FAILED WINDOWS HOSTS
@@ -237,7 +256,13 @@
   tasks:
     - name: Evaluate completed vs skipped Windows hosts
       ansible.builtin.set_fact:
-        skipped_windows: "{{ groups['windows'] | default([]) | difference(ansible_play_hosts_all | default([])) }}"
+        skipped_windows: >-
+          {{
+            hostvars | dict2items
+            | selectattr('value.turkey_targeted', 'defined')
+            | rejectattr('value.turkey_host_ok', 'defined')
+            | map(attribute='key') | list
+          }}
 
     - name: ALERT - Report Skipped or Timed-Out Windows Hosts
       ansible.builtin.debug:

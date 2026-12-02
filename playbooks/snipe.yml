@@ -14,32 +14,61 @@
   ignore_unreachable: true
   ignore_errors: true
   tasks:
+    - name: Mark targeted Linux hosts
+      ansible.builtin.set_fact:
+        snipe_targeted: true
+
     - name: Enumerate listeners and established connections
       ansible.builtin.shell: |
-        python3 - <<'PYEOF'
-        import subprocess, re, json
+        PYBIN="$(command -v python3 || command -v python3.12 || command -v python3.11 || command -v python3.9 || ls /usr/local/bin/python3* /usr/bin/python3* 2>/dev/null | head -n1)"
+        if [ -z "$PYBIN" ]; then
+          exit 1
+        fi
+        "$PYBIN" - <<'PYEOF'
+        import subprocess, re, json, shutil
         def run(c):
             return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
         listening = []
-        for line in run("ss -tulnH -p").splitlines():
-            parts = line.split()
-            if len(parts) < 5:
-                continue
-            proto = parts[0]
-            port = parts[4].rsplit(':', 1)[-1]
-            m = re.search(r'\("([^"]+)"', line)
-            listening.append({"port": port, "proto": proto, "process": (m.group(1) if m else "")})
         conns = []
-        for line in run("ss -tnH state established").splitlines():
-            parts = line.split()
-            if len(parts) < 5:
-                continue
-            peer = parts[4]
-            ip = peer.rsplit(':', 1)[0].strip('[]')
-            rp = peer.rsplit(':', 1)[-1]
-            if ip in ("127.0.0.1", "::1"):
-                continue
-            conns.append({"remote_ip": ip, "remote_port": rp})
+        if shutil.which("ss"):
+            for line in run("ss -tulnH -p").splitlines():
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                proto = parts[0]
+                port = parts[4].rsplit(':', 1)[-1]
+                m = re.search(r'\("([^"]+)"', line)
+                listening.append({"port": port, "proto": proto, "process": (m.group(1) if m else "")})
+            for line in run("ss -tnH state established").splitlines():
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                peer = parts[4]
+                ip = peer.rsplit(':', 1)[0].strip('[]')
+                rp = peer.rsplit(':', 1)[-1]
+                if ip in ("127.0.0.1", "::1"):
+                    continue
+                conns.append({"remote_ip": ip, "remote_port": rp})
+        elif shutil.which("sockstat"):
+            for line in run("sockstat -46ln").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) < 6:
+                    continue
+                proc = parts[1]
+                proto = parts[4]
+                local = parts[5]
+                port = local.rsplit(':', 1)[-1]
+                listening.append({"port": port, "proto": proto, "process": proc})
+            for line in run("sockstat -46c").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) < 7:
+                    continue
+                foreign = parts[6]
+                ip = foreign.rsplit(':', 1)[0].strip('[]')
+                rp = foreign.rsplit(':', 1)[-1]
+                if ip in ("127.0.0.1", "::1", "*"):
+                    continue
+                conns.append({"remote_ip": ip, "remote_port": rp})
         print(json.dumps({"listening": listening, "connections": conns}))
         PYEOF
       register: lin_report
@@ -65,6 +94,10 @@
   ignore_unreachable: true
   ignore_errors: true
   tasks:
+    - name: Mark targeted Windows hosts
+      ansible.builtin.set_fact:
+        snipe_targeted: true
+
     - name: Enumerate listeners and established connections
       ansible.windows.win_powershell:
         script: |
@@ -105,12 +138,19 @@
   vars:
     graph_dir: "{{ playbook_dir }}/../network-maps"
   tasks:
-    - name: Ensure Graphviz is installed
+    - name: Check if Graphviz (dot) is already installed
+      ansible.builtin.command: which dot
+      register: dot_check
+      changed_when: false
+      ignore_errors: true
+
+    - name: Ensure Graphviz is installed (if missing)
       ansible.builtin.apt:
         name: graphviz
         state: present
-        update_cache: true
       become: true
+      when: dot_check.rc | default(1) != 0
+      ignore_errors: true
  
     - name: Collect the jumpbox's own network state
       ansible.builtin.shell: |
@@ -282,12 +322,14 @@
         dot -Tpng {{ graph_dir }}/network-{{ ts }}.dot
         -o {{ graph_dir }}/network-{{ ts }}.png
       changed_when: true
+      ignore_errors: true
  
     - name: Render SVG
       ansible.builtin.command: >
         dot -Tsvg {{ graph_dir }}/network-{{ ts }}.dot
         -o {{ graph_dir }}/network-{{ ts }}.svg
       changed_when: true
+      ignore_errors: true
  
     - name: Report output location
       ansible.builtin.debug:
@@ -295,12 +337,12 @@
 
     - name: Evaluate scanned vs skipped hosts
       ansible.builtin.set_fact:
-        active_scanned: "{{ groups['all'] | select('in', hostvars) | selectattr('node_report', 'defined') | list }}"
         skipped_or_timed_out: >-
           {{
-            groups['all']
-            | reject('in', (groups['all'] | select('in', hostvars) | selectattr('node_report', 'defined') | list))
-            | difference(groups['jumpbox'] | default(['localhost']))
+            hostvars | dict2items
+            | selectattr('value.snipe_targeted', 'defined')
+            | rejectattr('value.node_report', 'defined')
+            | map(attribute='key') | list
           }}
 
     - name: ALERT - Report Skipped or Timed-Out Hosts

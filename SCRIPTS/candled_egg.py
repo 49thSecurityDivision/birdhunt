@@ -24,6 +24,7 @@ import sys
 import os
 import time
 import base64
+import shlex
 import yaml
 import hashlib
 import secrets
@@ -242,12 +243,14 @@ def load_inventory():
 
 
 # =============================================================================
-# SSH EXECUTION HELPERS (With Per-Command Timeout)
+# SSH EXECUTION HELPERS (With Per-Command Timeout & Exit Status Verification)
 # =============================================================================
 def run_ssh_command(client, command, handle_buffer=None, timeout=15):
-    """Execute SSH command with a strict timeout to prevent hung processes."""
-    stdin, stdout, stderr = client.exec_command(command, get_pty=True, timeout=timeout)
+    """Execute SSH command with strict timeout; returns (rc, stdout_bytes, stderr_bytes)."""
+    use_pty = handle_buffer is not None
+    stdin, stdout, stderr = client.exec_command(command, get_pty=use_pty, timeout=timeout)
     buffer = b""
+    err_buf = b""
     channel = stdout.channel
     channel.settimeout(timeout)
     start_time = time.time()
@@ -256,14 +259,19 @@ def run_ssh_command(client, command, handle_buffer=None, timeout=15):
         if time.time() - start_time > timeout:
             raise TimeoutError(f"Command execution timed out after {timeout} seconds: '{command[:40]}'")
         if channel.recv_ready():
-            buffer += channel.recv(1024)
+            buffer += channel.recv(4096)
             if handle_buffer is not None:
                 buffer = handle_buffer(buffer, stdin, stdout, stderr, client)
+        if channel.recv_stderr_ready():
+            err_buf += channel.recv_stderr(4096)
         time.sleep(0.05)
 
     while channel.recv_ready():
-        buffer += channel.recv(1024)
-    return buffer
+        buffer += channel.recv(4096)
+    while channel.recv_stderr_ready():
+        err_buf += channel.recv_stderr(4096)
+    rc = channel.recv_exit_status()
+    return rc, buffer, err_buf
 
 
 def gen_place_sudo_password(password):
@@ -277,11 +285,20 @@ def gen_place_sudo_password(password):
     return place_sudo_password
 
 
-def run_ssh_sudo_command(client, command, password, timeout=15):
-    buf = run_ssh_command(client, f"\\sudo -S -p '{SUDO_PASSWORD_PROMPT.decode()}' {command}", gen_place_sudo_password(password), timeout=timeout)
+def run_privileged_command(client, command, login_user, password, timeout=15):
+    """Run command as root directly or via sudo when logged in as a non-root user."""
+    if login_user == "root":
+        return run_ssh_command(client, command, handle_buffer=None, timeout=timeout)
+
+    rc, buf, err = run_ssh_command(
+        client,
+        f"\\sudo -S -p '{SUDO_PASSWORD_PROMPT.decode()}' {command}",
+        gen_place_sudo_password(password),
+        timeout=timeout,
+    )
     lines = buf.split(b"\r\n")
     new_lines = list(filter(lambda a: SUDO_PASSWORD_PROMPT not in a and b"<Password Prompt>" not in a, lines))
-    return b"\r\n".join(new_lines)
+    return rc, b"\r\n".join(new_lines), err
 
 
 # =============================================================================
@@ -291,6 +308,16 @@ def main():
     inv_path, raw_config, targets, inv_type = load_inventory()
     global_policy = raw_config.get("global_policy", {})
     timed_out_hosts = []
+
+    # Respect --limit when invoked from Ansible
+    limit_env = os.environ.get("LIMIT_HOSTS", "").strip()
+    if limit_env:
+        allowed = {h.strip() for h in limit_env.split(",") if h.strip() and not h.strip().startswith("!")}
+        excluded = {h.strip()[1:] for h in limit_env.split(",") if h.strip().startswith("!")}
+        if allowed and "all" not in allowed and "linux" not in allowed:
+            targets = [t for t in targets if t["hostname"] in allowed]
+        if excluded:
+            targets = [t for t in targets if t["hostname"] not in excluded]
 
     tty_print("")
     tty_print("=======================================================================")
@@ -323,11 +350,26 @@ def main():
             continue
 
         try:
-            raw_shells = run_ssh_command(ssh, "\\cat /etc/shells | \\grep -v '#'", timeout=10).decode(errors="ignore").split("\n")
+            _, raw_shells_bytes, _ = run_ssh_command(ssh, "cat /etc/shells | grep -v '#'", timeout=10)
+            raw_shells = raw_shells_bytes.decode(errors="ignore").split("\n")
             shells = list(map(lambda a: a.strip(), filter(lambda a: len(a) > 0, raw_shells)))
 
-            passwd_raw = base64.b64decode(run_ssh_command(ssh, "\\cat /etc/passwd | \\base64", timeout=10))
-            shadow_raw = base64.b64decode(run_ssh_sudo_command(ssh, "\\cat /etc/shadow | \\base64", login_pwd, timeout=10))
+            rc_pw, passwd_b64, err_pw = run_ssh_command(ssh, "cat /etc/passwd | base64", timeout=10)
+            if rc_pw != 0 or not passwd_b64.strip():
+                raise RuntimeError(f"Failed reading /etc/passwd (rc={rc_pw}): {err_pw.decode(errors='ignore').strip()}")
+            passwd_raw = base64.b64decode(passwd_b64.strip())
+
+            # FreeBSD uses /etc/master.passwd instead of /etc/shadow
+            rc_has_shadow, _, _ = run_privileged_command(ssh, "test -f /etc/shadow", login_user, login_pwd, timeout=10)
+            has_shadow = (rc_has_shadow == 0)
+            shadow_raw = b""
+            if has_shadow:
+                rc_sh, shadow_b64, err_sh = run_privileged_command(ssh, "cat /etc/shadow | base64", login_user, login_pwd, timeout=10)
+                if rc_sh != 0 or not shadow_b64.strip():
+                    raise RuntimeError(f"Failed reading /etc/shadow (rc={rc_sh}): {err_sh.decode(errors='ignore').strip()}")
+                shadow_raw = base64.b64decode(shadow_b64.strip())
+            else:
+                tty_print(f"[*] Note: /etc/shadow not present on {hname} (likely BSD/appliance); auditing /etc/passwd.")
         except Exception as e:
             tty_print(f"[-] ERROR / TIMEOUT reading credentials on {hname}: {e}")
             tty_print(f"    Skipping {hname}...")
@@ -336,8 +378,6 @@ def main():
                 ssh.close()
             except Exception:
                 pass
-            continue
-            ssh.close()
             continue
 
         user_entries = []
@@ -419,6 +459,8 @@ def main():
                     root_gid_users.append(username)
 
         users_to_delete = []
+        uid_reassignments = []
+        gid_reassignments = []
         blacklist_never_rotate = []
         whitelist_keep = []
 
@@ -429,11 +471,9 @@ def main():
             while user_input not in "rdi":
                 user_input = tty_prompt(f"Select action for UID 0 backdoor '{username}': [r=reassign UID, d=delete user, i=ignore]: ")
             if user_input == "r":
-                for i in range(len(user_entries)):
-                    if user_entries[i][0] == username:
-                        user_entries[i][2] = next_uid
-                        tty_print(f"[+] Reassigned UID for '{username}' to {next_uid}")
-                        next_uid += 1
+                uid_reassignments.append((username, next_uid))
+                tty_print(f"[+] Queued UID reassignment for '{username}' -> {next_uid}")
+                next_uid += 1
             elif user_input == "d":
                 users_to_delete.append(username)
                 tty_print(f"[+] Flagged backdoor '{username}' for deletion")
@@ -445,11 +485,9 @@ def main():
             while user_input not in "rdi":
                 user_input = tty_prompt(f"Select action for root GID user '{username}': [r=reassign GID, d=delete user, i=ignore]: ")
             if user_input == "r":
-                for i in range(len(user_entries)):
-                    if user_entries[i][0] == username:
-                        user_entries[i][3] = next_gid
-                        tty_print(f"[+] Reassigned GID for '{username}' to {next_gid}")
-                        next_gid += 1
+                gid_reassignments.append((username, next_gid))
+                tty_print(f"[+] Queued GID reassignment for '{username}' -> {next_gid}")
+                next_gid += 1
             elif user_input == "d":
                 users_to_delete.append(username)
                 tty_print(f"[+] Flagged '{username}' for deletion")
@@ -459,6 +497,7 @@ def main():
 
         # Step 3: Interactive User Password Auditing & Rotation Prompting (Method 2)
         password_rotations = {}
+        rotated_hashes = {}
         for username, password, uid, gid, comment, home_dir, login_shell in unshadowed_entries:
             # Skip accounts that are already locked, disabled, or marked for deletion
             if password.startswith("!") or password.startswith("*") or len(password) == 0:
@@ -498,17 +537,7 @@ def main():
             if policy in ("rotate", "always"):
                 new_pw = gen_password(username, hname)
                 password_rotations[username] = new_pw
-                # Update shadow entry hash
-                new_hash = hash_shadow_password(new_pw)
-                found = False
-                for i in range(len(shadow_entries)):
-                    if shadow_entries[i][0] == username:
-                        shadow_entries[i][1] = new_hash
-                        shadow_entries[i][2] = str(days_since_epoch)
-                        found = True
-                        break
-                if not found:
-                    shadow_entries.append([username, new_hash, str(days_since_epoch), "0", "99999", "7", "", "", ""])
+                rotated_hashes[username] = hash_shadow_password(new_pw)
 
             elif policy == "never":
                 blacklist_never_rotate.append(username)
@@ -519,40 +548,105 @@ def main():
                 users_to_delete.append(username)
                 tty_print(f"    -> Added '{username}' to deletion blacklist.")
 
-        # Filter out deleted users from passwd and shadow
-        if users_to_delete:
-            user_entries = [u for u in user_entries if u[0] not in users_to_delete]
-            shadow_entries = [s for s in shadow_entries if s[0] not in users_to_delete]
-
-        updated_passwd = "\n".join(":".join(map(str, a)) for a in user_entries) + "\n"
-        updated_shadow = "\n".join(":".join(map(str, a)) for a in shadow_entries) + "\n"
-
         tty_print("")
         tty_print(f"[*] Summary for {hname}: {len(password_rotations)} passwords to rotate, {len(users_to_delete)} users to delete, {len(blacklist_never_rotate)} blacklisted from rotation.")
         confirm = tty_prompt(f"Ready to apply changes to {hname}? [y/n, default: y]: ", default="y")
         if confirm.lower() in ("y", "yes", ""):
-            new_passwd_b64 = base64.b64encode(updated_passwd.encode()).decode()
-            new_shadow_b64 = base64.b64encode(updated_shadow.encode()).decode()
+            # Create safety backups first
+            run_privileged_command(
+                ssh,
+                "mkdir -p /root/birdhunt_backups && cp -p /etc/passwd /root/birdhunt_backups/passwd.candler.bak && ([ ! -f /etc/shadow ] || cp -p /etc/shadow /root/birdhunt_backups/shadow.candler.bak)",
+                login_user,
+                login_pwd,
+                timeout=10,
+            )
 
-            run_ssh_sudo_command(ssh, f"sh -c '\\echo \"{new_passwd_b64}\" | \\base64 -d > /etc/passwd.tmp'", login_pwd)
-            run_ssh_sudo_command(ssh, f"sh -c '\\echo \"{new_shadow_b64}\" | \\base64 -d > /etc/shadow.tmp'", login_pwd)
-            run_ssh_sudo_command(ssh, "\\chmod 644 /etc/passwd.tmp", login_pwd)
-            run_ssh_sudo_command(ssh, "\\chmod 640 /etc/shadow.tmp", login_pwd)
-            run_ssh_sudo_command(ssh, "\\mv /etc/shadow.tmp /etc/shadow", login_pwd)
-            run_ssh_sudo_command(ssh, "\\mv /etc/passwd.tmp /etc/passwd", login_pwd)
+            # Relocate unshadowed passwords safely via pwconv if available
+            if passwd_password_users and has_shadow:
+                run_privileged_command(ssh, "command -v pwconv >/dev/null 2>&1 && pwconv || true", login_user, login_pwd, timeout=10)
 
-            # Delete users via userdel if requested
+            # Reassign rogue UIDs / GIDs
+            for u, new_u in uid_reassignments:
+                rc_u, _, err_u = run_privileged_command(
+                    ssh,
+                    f"sh -c 'if command -v usermod >/dev/null 2>&1; then usermod -u {int(new_u)} {shlex.quote(u)}; elif command -v pw >/dev/null 2>&1; then pw usermod {shlex.quote(u)} -u {int(new_u)}; fi'",
+                    login_user,
+                    login_pwd,
+                    timeout=10,
+                )
+                if rc_u == 0:
+                    tty_print(f"[✓] Reassigned UID for '{u}' to {new_u} on {hname}")
+                else:
+                    tty_print(f"[-] Failed reassigning UID for '{u}' on {hname}: {err_u.decode(errors='ignore').strip()}")
+
+            for u, new_g in gid_reassignments:
+                rc_g, _, err_g = run_privileged_command(
+                    ssh,
+                    f"sh -c 'if command -v usermod >/dev/null 2>&1; then usermod -g {int(new_g)} {shlex.quote(u)}; elif command -v pw >/dev/null 2>&1; then pw usermod {shlex.quote(u)} -g {int(new_g)}; fi'",
+                    login_user,
+                    login_pwd,
+                    timeout=10,
+                )
+                if rc_g == 0:
+                    tty_print(f"[✓] Reassigned GID for '{u}' to {new_g} on {hname}")
+                else:
+                    tty_print(f"[-] Failed reassigning GID for '{u}' on {hname}: {err_g.decode(errors='ignore').strip()}")
+
+            # Rotate passwords safely via usermod -p (preserves SELinux context) with chpasswd/pw fallback
+            verified_rotations = {}
+            failed_rotations = []
+            for u, new_pw in password_rotations.items():
+                new_hash = rotated_hashes[u]
+                q_user = shlex.quote(u)
+                q_hash = shlex.quote(new_hash)
+                q_pw = shlex.quote(new_pw)
+                rotate_cmd = (
+                    f"sh -c 'if command -v usermod >/dev/null 2>&1; then "
+                    f"usermod -p {q_hash} {q_user}; "
+                    f"elif command -v chpasswd >/dev/null 2>&1; then "
+                    f"printf \"%s:%s\\n\" {q_user} {q_pw} | chpasswd; "
+                    f"elif command -v pw >/dev/null 2>&1; then "
+                    f"printf \"%s\\n\" {q_pw} | pw usermod {q_user} -h 0; "
+                    f"else exit 127; fi'"
+                )
+                try:
+                    rc_r, _, err_r = run_privileged_command(ssh, rotate_cmd, login_user, login_pwd, timeout=10)
+                    if rc_r == 0:
+                        verified_rotations[u] = new_pw
+                        tty_print(f"[✓] Rotated password for '{u}' on {hname}")
+                    else:
+                        msg = err_r.decode(errors="ignore").strip() or f"exit code {rc_r}"
+                        failed_rotations.append(f"{u}: {msg}")
+                        tty_print(f"[-] FAILED rotating '{u}' on {hname}: {msg}")
+                except Exception as e:
+                    failed_rotations.append(f"{u}: {e}")
+                    tty_print(f"[-] TIMEOUT/ERROR rotating '{u}' on {hname}: {e}")
+
+            if failed_rotations:
+                timed_out_hosts.append({"host": hname, "ip": ip, "reason": "; ".join(failed_rotations)})
+
+            # Delete users via userdel / pw if requested
+            verified_deletions = []
             for u in users_to_delete:
-                run_ssh_sudo_command(ssh, f"\\userdel -r {u}", login_pwd)
-                tty_print(f"[✓] Deleted user '{u}' on {hname}")
+                q_user = shlex.quote(u)
+                rc_d, _, err_d = run_privileged_command(
+                    ssh,
+                    f"sh -c 'if command -v userdel >/dev/null 2>&1; then userdel -r {q_user}; elif command -v pw >/dev/null 2>&1; then pw userdel {q_user} -r; fi'",
+                    login_user,
+                    login_pwd,
+                    timeout=10,
+                )
+                if rc_d == 0:
+                    verified_deletions.append(u)
+                    tty_print(f"[✓] Deleted user '{u}' on {hname}")
+                else:
+                    tty_print(f"[-] Failed deleting user '{u}' on {hname}: {err_d.decode(errors='ignore').strip()}")
 
-            tty_print(f"[✓] Successfully updated /etc/passwd and /etc/shadow on {hname}.")
-
-            # Step 4: Synchronize choices to inventory in-memory reference
+            # Step 4: Synchronize ONLY verified changes back to nest.yaml
             if inv_type == "nest":
                 href = target["host_ref"]
                 href.setdefault("user_passwords", {})
-                for u, p in password_rotations.items():
+                for u, p in verified_rotations.items():
                     href["user_passwords"][u] = p
                     if u == login_user:
                         href["ansible_password"] = p
@@ -560,7 +654,7 @@ def main():
 
                 # Update blacklist (deleted rogue accounts)
                 cur_bl = set(href.get("blacklist", []))
-                for u in users_to_delete:
+                for u in verified_deletions:
                     cur_bl.add(u)
                 href["blacklist"] = sorted(list(cur_bl))
 
