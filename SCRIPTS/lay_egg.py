@@ -155,6 +155,9 @@ def main():
     win_port = int(prompt("Default Windows WinRM port", default="5985"))
 
     print_ui("")
+    jumpbox_sudo_pass = prompt_secret(
+        "Jumpbox local sudo password (optional - needed for Wazuh on localhost)", default=""
+    )
     seed_val = prompt("Competition Password Rotation Seed", default="CCDC2026SecureSeed!")
 
     # --- STEP 2: HOST ENTRY MODE ---
@@ -321,6 +324,11 @@ def main():
                         "localhost": {
                             "ansible_connection": "local",
                             "ansible_python_interpreter": "{{ ansible_playbook_python }}",
+                            **(
+                                {"ansible_become_password": jumpbox_sudo_pass}
+                                if jumpbox_sudo_pass
+                                else {}
+                            ),
                         }
                     }
                 },

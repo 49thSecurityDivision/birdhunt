@@ -20,7 +20,7 @@
 - name: Deploy Wazuh Manager Stack on Jumpbox
   hosts: localhost
   connection: local
-  become: true
+  become: false
   gather_facts: true
   vars:
     wazuh_version: "4.9"
@@ -40,6 +40,31 @@
       ansible.builtin.debug:
         msg: "Wazuh Manager IP set to: {{ resolved_manager_ip }}"
 
+    - name: Test local sudo access on Jumpbox
+      ansible.builtin.command:
+        cmd: "true"
+      become: true
+      timeout: 5
+      changed_when: false
+      ignore_errors: true
+      register: jumpbox_become_test
+
+    - name: Prompt for Jumpbox sudo password if needed
+      ansible.builtin.pause:
+        prompt: "Enter Jumpbox local sudo password for Wazuh installation (leave empty to skip prompt)"
+        echo: false
+      register: jumpbox_sudo_prompt
+      when: jumpbox_become_test.failed | default(false)
+
+    - name: Set Jumpbox become password in memory
+      ansible.builtin.set_fact:
+        ansible_become_password: "{{ jumpbox_sudo_prompt.user_input }}"
+      no_log: true
+      when:
+        - jumpbox_sudo_prompt is defined
+        - jumpbox_sudo_prompt.user_input is defined
+        - jumpbox_sudo_prompt.user_input | length > 0
+
     - name: Check if Wazuh Manager is already installed and active
       ansible.builtin.command: systemctl is-active wazuh-manager
       register: manager_status
@@ -57,6 +82,7 @@
         src: "{{ playbook_dir }}/files/wazuh-install.sh"
         dest: /tmp/wazuh-install.sh
         mode: "0755"
+      become: true
       when:
         - manager_status.rc != 0
         - staged_wazuh_installer.stat.exists | default(false)
@@ -66,6 +92,7 @@
         url: "https://packages.wazuh.com/{{ wazuh_version }}/wazuh-install.sh"
         dest: /tmp/wazuh-install.sh
         mode: "0755"
+      become: true
       timeout: 20
       when:
         - manager_status.rc != 0
@@ -75,6 +102,7 @@
       ansible.builtin.command: bash /tmp/wazuh-install.sh -a -i
       args:
         chdir: /tmp
+      become: true
       timeout: 0
       register: wazuh_install_out
       when: manager_status.rc != 0
@@ -83,6 +111,7 @@
       ansible.builtin.shell: |
         tar -axf /tmp/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt -O > "{{ playbook_dir }}/../wazuh_credentials.txt"
         chmod 600 "{{ playbook_dir }}/../wazuh_credentials.txt"
+      become: true
       when:
         - manager_status.rc != 0
         - wazuh_install_out is changed
@@ -122,6 +151,7 @@
         name: wazuh-manager
         state: started
         enabled: true
+      become: true
 
     - name: Allow Wazuh Agent and Dashboard ports through UFW (if UFW is active)
       ansible.builtin.shell: |
@@ -131,6 +161,7 @@
           ufw allow 55000/tcp
           ufw allow 443/tcp
         fi
+      become: true
       changed_when: false
 
 # =============================================================================

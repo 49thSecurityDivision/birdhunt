@@ -113,7 +113,7 @@ Capture baseline listening sockets and established connections before hardening:
 ansible-playbook playbooks/snipe.yml
 ```
 * Supports Linux (`ss`), BSD appliances (`sockstat`), and Windows (`Get-NetTCPConnection`).
-* Automatically skips unreachable/hung hosts after 20s and prints a summary alert at the end.
+* Automatically skips unreachable/hung hosts (15s preflight, 30s enumeration / 60s task timeout) and prints a summary alert at the end.
 * View the generated topology map on the Jumpbox:
   ```bash
   ls -lh network-maps/
@@ -182,8 +182,10 @@ ansible-playbook playbooks/partridge.yml
 ### Minute 0:13 – 0:15 | Phase 4: Wazuh SIEM & Sysmon ([`guineafowl.yml`](file:///Users/matt/Desktop/BirdHunt/playbooks/guineafowl.yml))
 ```bash
 ansible-playbook playbooks/guineafowl.yml
+# Or pass -K upfront if you did not set a Jumpbox sudo password in nest.yaml:
+ansible-playbook -K playbooks/guineafowl.yml
 ```
-* Deploys Wazuh Manager/Indexer/Dashboard on the Jumpbox (credentials saved to `wazuh_credentials.txt` and synced to `nest.yaml` under `jumpbox`), offline `.deb`/`.rpm`/`.msi` agents, and Sysmon64 with SwiftOnSecurity baseline config.
+* Deploys Wazuh Manager/Indexer/Dashboard on the Jumpbox (credentials saved to `wazuh_credentials.txt` and synced to `nest.yaml` under `jumpbox`), offline `.deb`/`.rpm`/`.msi` agents, and Sysmon64 with SwiftOnSecurity baseline config. If `ansible_become_password` is omitted from `localhost` in `nest.yaml` and `-K` is not passed, it prompts once interactively for the Jumpbox `sudo` password instead of failing.
 
 ---
 

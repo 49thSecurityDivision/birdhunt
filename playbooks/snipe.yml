@@ -35,12 +35,18 @@
         fi
         "$PYBIN" - <<'PYEOF'
         import subprocess, re, json, shutil
-        def run(c):
-            return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+        def run(c, t=10):
+            try:
+                return subprocess.run(c, shell=True, capture_output=True, text=True, timeout=t).stdout
+            except subprocess.TimeoutExpired:
+                return ""
         listening = []
         conns = []
         if shutil.which("ss"):
-            for line in run("ss -tulnH -p").splitlines():
+            ss_out = run("ss -tulnH -p", 10)
+            if not ss_out.strip():
+                ss_out = run("ss -tulnH", 5)
+            for line in ss_out.splitlines():
                 parts = line.split()
                 if len(parts) < 5:
                     continue
@@ -118,13 +124,15 @@
       ansible.windows.win_powershell:
         script: |
           $ErrorActionPreference = 'SilentlyContinue'
+          $procs = @{}
+          Get-Process | ForEach-Object { $procs[[int]$_.Id] = [string]$_.Name }
           $tcp = Get-NetTCPConnection -State Listen | ForEach-Object {
-            $p = Get-Process -Id $_.OwningProcess
-            [pscustomobject]@{ port = [string]$_.LocalPort; proto = 'tcp'; process = [string]$p.Name }
+            $pname = if ($procs.ContainsKey([int]$_.OwningProcess)) { $procs[[int]$_.OwningProcess] } else { '' }
+            [pscustomobject]@{ port = [string]$_.LocalPort; proto = 'tcp'; process = $pname }
           }
           $udp = Get-NetUDPEndpoint | ForEach-Object {
-            $p = Get-Process -Id $_.OwningProcess
-            [pscustomobject]@{ port = [string]$_.LocalPort; proto = 'udp'; process = [string]$p.Name }
+            $pname = if ($procs.ContainsKey([int]$_.OwningProcess)) { $procs[[int]$_.OwningProcess] } else { '' }
+            [pscustomobject]@{ port = [string]$_.LocalPort; proto = 'udp'; process = $pname }
           }
           $est = Get-NetTCPConnection -State Established |
             Where-Object { $_.RemoteAddress -notmatch '^(127\.|::1$|0\.0\.0\.0$)' } |
@@ -166,7 +174,7 @@
       when: dot_check.rc | default(1) != 0
       ignore_errors: true
  
-    - name: Collect the jumpbox's own network state
+    - name: Collect the jumpbox's own network state (privileged)
       ansible.builtin.shell: |
         python3 - <<'PYEOF'
         import subprocess, re, json
@@ -192,9 +200,43 @@
             conns.append({"remote_ip": ip, "remote_port": rp})
         print(json.dumps({"listening": listening, "connections": conns}))
         PYEOF
-      register: jump_report
+      register: jump_report_priv
       changed_when: false
       become: true
+      ignore_errors: true
+
+    - name: Collect the jumpbox's own network state (unprivileged fallback)
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import subprocess, re, json
+        def run(c):
+            return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+        listening = []
+        for line in run("ss -tulnH").splitlines():
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            port = parts[4].rsplit(':', 1)[-1]
+            listening.append({"port": port, "proto": parts[0], "process": ""})
+        conns = []
+        for line in run("ss -tnH state established").splitlines():
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            ip = parts[4].rsplit(':', 1)[0].strip('[]')
+            rp = parts[4].rsplit(':', 1)[-1]
+            if ip in ("127.0.0.1", "::1"):
+                continue
+            conns.append({"remote_ip": ip, "remote_port": rp})
+        print(json.dumps({"listening": listening, "connections": conns}))
+        PYEOF
+      register: jump_report_unpriv
+      changed_when: false
+      when: jump_report_priv.failed | default(true)
+
+    - name: Select jumpbox network report
+      ansible.builtin.set_fact:
+        jump_report: "{{ jump_report_unpriv if (jump_report_priv.failed | default(true)) else jump_report_priv }}"
  
     - name: Store jumpbox node report
       ansible.builtin.set_fact:
