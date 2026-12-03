@@ -12,11 +12,20 @@
   gather_facts: false
   become: true
   ignore_unreachable: true
-  ignore_errors: true
   tasks:
     - name: Mark targeted Linux hosts
       ansible.builtin.set_fact:
         snipe_targeted: true
+
+    - name: Preflight SSH reachability check
+      ansible.builtin.ping:
+      timeout: 15
+      register: lin_preflight
+      ignore_errors: true
+
+    - name: Skip unreachable or timed-out Linux hosts immediately
+      ansible.builtin.meta: end_host
+      when: lin_preflight.unreachable | default(false) or lin_preflight.failed | default(false)
 
     - name: Enumerate listeners and established connections
       ansible.builtin.shell: |
@@ -72,11 +81,9 @@
         print(json.dumps({"listening": listening, "connections": conns}))
         PYEOF
       register: lin_report
-      async: 20
-      poll: 2
+      timeout: 30
       changed_when: false
       ignore_errors: true
-      ignore_unreachable: true
 
     - name: Store Linux node report
       ansible.builtin.set_fact:
@@ -92,11 +99,20 @@
   hosts: windows
   gather_facts: false
   ignore_unreachable: true
-  ignore_errors: true
   tasks:
     - name: Mark targeted Windows hosts
       ansible.builtin.set_fact:
         snipe_targeted: true
+
+    - name: Preflight WinRM reachability check
+      ansible.windows.win_ping:
+      timeout: 15
+      register: win_preflight
+      ignore_errors: true
+
+    - name: Skip unreachable or timed-out Windows hosts immediately
+      ansible.builtin.meta: end_host
+      when: win_preflight.unreachable | default(false) or win_preflight.failed | default(false)
 
     - name: Enumerate listeners and established connections
       ansible.windows.win_powershell:
@@ -117,10 +133,8 @@
             }
           [pscustomobject]@{ listening = @($tcp) + @($udp); connections = @($est) }
       register: win_report
-      async: 20
-      poll: 2
+      timeout: 30
       ignore_errors: true
-      ignore_unreachable: true
 
     - name: Store Windows node report
       ansible.builtin.set_fact:

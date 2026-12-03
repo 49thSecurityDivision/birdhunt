@@ -4,10 +4,11 @@
 #
 # By default, runs the interactive "Egg Candler" audit flow (Method 2) on the
 # operator's console, prompting for rogue UID 0 / GID 0 accounts and user
-# rotation/blacklisting decisions.
+# rotation/blacklisting decisions, and persisting all passwords to nest.yaml.
 #
 # Can be run in automated non-interactive batch mode by passing:
 #   -e "interactive=false" or -e "batch=true" (with seed_val set)
+# Enforces preflight reachability, 60s task timeout, auto-skip, and alerts.
 # =============================================================================
 
 # =============================================================================
@@ -28,6 +29,7 @@
   tasks:
     - name: Launch Egg Candler interactive auditor (Method 2)
       ansible.builtin.command: "{{ ansible_playbook_python }} {{ playbook_dir }}/../SCRIPTS/candled_egg.py"
+      timeout: 0
       environment:
         LIMIT_HOSTS: "{{ ansible_limit | default('') }}"
         SEED_VAL: "{{ seed_val | default('') }}"
@@ -45,7 +47,6 @@
   become: true
   gather_facts: false
   ignore_unreachable: true
-  ignore_errors: true
   tags:
     - passwords
     - users
@@ -60,353 +61,353 @@
       ansible.builtin.set_fact:
         quail_targeted: true
 
-    - name: Ensure backup directory exists
-      ansible.builtin.file:
-        path: "{{ backup_dir }}"
-        state: directory
-        mode: "0700"
-      register: backup_dir_res
+    - name: Preflight SSH reachability check
+      ansible.builtin.ping:
+      timeout: 15
+      register: lin_preflight
+      ignore_errors: true
 
-    - name: Set backup timestamp (controller UTC)
-      ansible.builtin.set_fact:
-        bh_ts: "{{ now(utc=true, fmt='%Y%m%d_%H%M%S') }}"
-      when:
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
-        - not (backup_dir_res.failed | default(false))
+    - name: Skip unreachable or timed-out Linux hosts immediately
+      ansible.builtin.meta: end_host
+      when: lin_preflight.unreachable | default(false) or lin_preflight.failed | default(false)
 
-    - name: Check if /etc/shadow exists
-      ansible.builtin.stat:
-        path: /etc/shadow
-      register: shadow_stat
-      when:
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
-        - not (backup_dir_res.failed | default(false))
+    - name: Linux Audit & Hardening Execution Block (60s Task Timeout)
+      block:
+        - name: Ensure backup directory exists
+          ansible.builtin.file:
+            path: "{{ backup_dir }}"
+            state: directory
+            mode: "0700"
 
-    - name: Create safety backup of /etc/passwd
-      ansible.builtin.copy:
-        src: /etc/passwd
-        dest: "{{ backup_dir }}/passwd.{{ bh_ts }}.bak"
-        remote_src: true
-        mode: "0644"
-      when:
-        - bh_ts is defined
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
+        - name: Set backup timestamp (controller UTC)
+          ansible.builtin.set_fact:
+            bh_ts: "{{ now(utc=true, fmt='%Y%m%d_%H%M%S') }}"
 
-    - name: Create safety backup of /etc/shadow
-      ansible.builtin.copy:
-        src: /etc/shadow
-        dest: "{{ backup_dir }}/shadow.{{ bh_ts }}.bak"
-        remote_src: true
-        mode: "0600"
-      when:
-        - bh_ts is defined
-        - shadow_stat.stat.exists | default(false)
+        - name: Check if /etc/shadow exists
+          ansible.builtin.stat:
+            path: /etc/shadow
+          register: shadow_stat
 
-    # -------------------------------------------------------------------------
-    # STEP 1: RELOCATE UNENCRYPTED / UN-SHADOWED PASSWORDS
-    # -------------------------------------------------------------------------
-    - name: Relocate unshadowed passwords from /etc/passwd to /etc/shadow
-      ansible.builtin.shell: |
-        PYBIN="$(command -v python3 || command -v python3.12 || command -v python3.11 || command -v python3.9 || ls /usr/local/bin/python3* /usr/bin/python3* 2>/dev/null | head -n1)"
-        if [ -z "$PYBIN" ]; then
-          echo "No Python 3 binary found on target."
-          exit 0
-        fi
-        "$PYBIN" - <<'PYEOF'
-        import sys, os, time
-        if not os.path.exists('/etc/shadow'):
-            print("No /etc/shadow on this OS; skipping unshadow check.")
-            sys.exit(0)
-        days_since_epoch = int(time.time() // 86400)
+        - name: Create safety backup of /etc/passwd
+          ansible.builtin.copy:
+            src: /etc/passwd
+            dest: "{{ backup_dir }}/passwd.{{ bh_ts }}.bak"
+            remote_src: true
+            mode: "0644"
 
-        with open('/etc/passwd', 'r') as f:
-            passwd_lines = [l.strip().split(':') for l in f if l.strip()]
+        - name: Create safety backup of /etc/shadow
+          ansible.builtin.copy:
+            src: /etc/shadow
+            dest: "{{ backup_dir }}/shadow.{{ bh_ts }}.bak"
+            remote_src: true
+            mode: "0600"
+          when: shadow_stat.stat.exists | default(false)
 
-        with open('/etc/shadow', 'r') as f:
-            shadow_dict = {}
-            for l in f:
-                if l.strip():
-                    parts = l.strip().split(':')
-                    shadow_dict[parts[0]] = parts
+        # ---------------------------------------------------------------------
+        # STEP 1: RELOCATE UNENCRYPTED / UN-SHADOWED PASSWORDS
+        # ---------------------------------------------------------------------
+        - name: Relocate unshadowed passwords from /etc/passwd to /etc/shadow
+          ansible.builtin.shell: |
+            PYBIN="$(command -v python3 || command -v python3.12 || command -v python3.11 || command -v python3.9 || ls /usr/local/bin/python3* /usr/bin/python3* 2>/dev/null | head -n1)"
+            if [ -z "$PYBIN" ]; then
+              echo "No Python 3 binary found on target."
+              exit 0
+            fi
+            "$PYBIN" - <<'PYEOF'
+            import sys, os, time
+            if not os.path.exists('/etc/shadow'):
+                print("No /etc/shadow on this OS; skipping unshadow check.")
+                sys.exit(0)
+            days_since_epoch = int(time.time() // 86400)
 
-        unshadowed_found = []
-        passwd_updated = False
-        new_passwd_lines = []
+            with open('/etc/passwd', 'r') as f:
+                passwd_lines = [l.strip().split(':') for l in f if l.strip()]
 
-        for entry in passwd_lines:
-            if len(entry) < 7:
-                new_passwd_lines.append(':'.join(entry))
-                continue
-            username = entry[0]
-            pw = entry[1]
-            if pw != 'x':
-                unshadowed_found.append(username)
-                passwd_updated = True
-                entry[1] = 'x'
-                if username in shadow_dict:
-                    shadow_dict[username][1] = pw
-                    shadow_dict[username][2] = str(days_since_epoch)
-                else:
-                    shadow_dict[username] = [username, pw, str(days_since_epoch), '0', '99999', '7', '', '', '']
-            new_passwd_lines.append(':'.join(entry))
-
-        if passwd_updated:
-            with open('/etc/passwd.birdhunt.tmp', 'w') as f:
-                f.write('\n'.join(new_passwd_lines) + '\n')
-            with open('/etc/shadow.birdhunt.tmp', 'w') as f:
-                for parts in shadow_dict.values():
-                    f.write(':'.join(parts) + '\n')
-            import subprocess
-            subprocess.run(['chmod', '644', '/etc/passwd.birdhunt.tmp'], check=True)
-            subprocess.run(['chmod', '640', '/etc/shadow.birdhunt.tmp'], check=True)
-            subprocess.run(['mv', '/etc/passwd.birdhunt.tmp', '/etc/passwd'], check=True)
-            subprocess.run(['mv', '/etc/shadow.birdhunt.tmp', '/etc/shadow'], check=True)
-            print(f"Fixed {len(unshadowed_found)} unshadowed accounts: {', '.join(unshadowed_found)}")
-        else:
-            print("No unshadowed passwords found.")
-        PYEOF
-      register: unshadow_out
-      changed_when: "'Fixed' in unshadow_out.stdout"
-      when:
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
-
-    # -------------------------------------------------------------------------
-    # STEP 2: AUDIT USERS, ROOT UIDs (UID 0), DUPLICATE UIDs, ROOT GIDs (GID 0)
-    # -------------------------------------------------------------------------
-    - name: Run account security audit (UID 0, duplicate UIDs, GID 0, shell check)
-      ansible.builtin.shell: |
-        PYBIN="$(command -v python3 || command -v python3.12 || command -v python3.11 || command -v python3.9 || ls /usr/local/bin/python3* /usr/bin/python3* 2>/dev/null | head -n1)"
-        if [ -z "$PYBIN" ]; then
-          exit 1
-        fi
-        "$PYBIN" - <<'PYEOF'
-        import json, os
-
-        valid_shells = set()
-        if os.path.exists('/etc/shells'):
-            with open('/etc/shells', 'r') as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith('#'):
-                        valid_shells.add(line)
-
-        shadow_status = {}
-        if os.path.exists('/etc/shadow'):
             with open('/etc/shadow', 'r') as f:
+                shadow_dict = {}
+                for l in f:
+                    if l.strip():
+                        parts = l.strip().split(':')
+                        shadow_dict[parts[0]] = parts
+
+            unshadowed_found = []
+            passwd_updated = False
+            new_passwd_lines = []
+
+            for entry in passwd_lines:
+                if len(entry) < 7:
+                    new_passwd_lines.append(':'.join(entry))
+                    continue
+                username = entry[0]
+                pw = entry[1]
+                if pw != 'x':
+                    unshadowed_found.append(username)
+                    passwd_updated = True
+                    entry[1] = 'x'
+                    if username in shadow_dict:
+                        shadow_dict[username][1] = pw
+                        shadow_dict[username][2] = str(days_since_epoch)
+                    else:
+                        shadow_dict[username] = [username, pw, str(days_since_epoch), '0', '99999', '7', '', '', '']
+                new_passwd_lines.append(':'.join(entry))
+
+            if passwd_updated:
+                with open('/etc/passwd.birdhunt.tmp', 'w') as f:
+                    f.write('\n'.join(new_passwd_lines) + '\n')
+                with open('/etc/shadow.birdhunt.tmp', 'w') as f:
+                    for parts in shadow_dict.values():
+                        f.write(':'.join(parts) + '\n')
+                import subprocess
+                subprocess.run(['chmod', '644', '/etc/passwd.birdhunt.tmp'], check=True)
+                subprocess.run(['chmod', '640', '/etc/shadow.birdhunt.tmp'], check=True)
+                subprocess.run(['mv', '/etc/passwd.birdhunt.tmp', '/etc/passwd'], check=True)
+                subprocess.run(['mv', '/etc/shadow.birdhunt.tmp', '/etc/shadow'], check=True)
+                print(f"Fixed {len(unshadowed_found)} unshadowed accounts: {', '.join(unshadowed_found)}")
+            else:
+                print("No unshadowed passwords found.")
+            PYEOF
+          register: unshadow_out
+          changed_when: "'Fixed' in unshadow_out.stdout"
+
+        # ---------------------------------------------------------------------
+        # STEP 2: AUDIT USERS, ROOT UIDs (UID 0), DUPLICATE UIDs, ROOT GIDs
+        # ---------------------------------------------------------------------
+        - name: Run account security audit (UID 0, duplicate UIDs, GID 0, shell check)
+          ansible.builtin.shell: |
+            PYBIN="$(command -v python3 || command -v python3.12 || command -v python3.11 || command -v python3.9 || ls /usr/local/bin/python3* /usr/bin/python3* 2>/dev/null | head -n1)"
+            if [ -z "$PYBIN" ]; then
+              exit 1
+            fi
+            "$PYBIN" - <<'PYEOF'
+            import json, os
+
+            valid_shells = set()
+            if os.path.exists('/etc/shells'):
+                with open('/etc/shells', 'r') as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith('#'):
+                            valid_shells.add(line)
+
+            shadow_status = {}
+            if os.path.exists('/etc/shadow'):
+                with open('/etc/shadow', 'r') as f:
+                    for line in f:
+                        if line.strip():
+                            parts = line.strip().split(':')
+                            uname = parts[0]
+                            pwd = parts[1] if len(parts) > 1 else ''
+                            is_locked = pwd.startswith('!') or pwd.startswith('*') or len(pwd) == 0
+                            shadow_status[uname] = {'locked': is_locked, 'has_hash': not is_locked}
+
+            user_entries = []
+            uid_map = {}
+            root_uids = []
+            root_gids = []
+            shell_mismatch = []
+
+            with open('/etc/passwd', 'r') as f:
                 for line in f:
-                    if line.strip():
-                        parts = line.strip().split(':')
-                        uname = parts[0]
-                        pwd = parts[1] if len(parts) > 1 else ''
-                        is_locked = pwd.startswith('!') or pwd.startswith('*') or len(pwd) == 0
-                        shadow_status[uname] = {'locked': is_locked, 'has_hash': not is_locked}
+                    if not line.strip() or line.strip().startswith('#'):
+                        continue
+                    parts = line.strip().split(':')
+                    if len(parts) < 7:
+                        continue
+                    username, _, uid_str, gid_str, comment, home, shell = parts[:7]
+                    uid = int(uid_str)
+                    gid = int(gid_str)
 
-        user_entries = []
-        uid_map = {}
-        root_uids = []
-        root_gids = []
-        shell_mismatch = []
+                    if uid == 0 and username != 'root':
+                        root_uids.append(username)
 
-        with open('/etc/passwd', 'r') as f:
-            for line in f:
-                if not line.strip() or line.strip().startswith('#'):
-                    continue
-                parts = line.strip().split(':')
-                if len(parts) < 7:
-                    continue
-                username, _, uid_str, gid_str, comment, home, shell = parts[:7]
-                uid = int(uid_str)
-                gid = int(gid_str)
+                    if gid == 0 and username != 'root':
+                        root_gids.append(username)
 
-                if uid == 0 and username != 'root':
-                    root_uids.append(username)
+                    uid_map.setdefault(uid, []).append(username)
 
-                if gid == 0 and username != 'root':
-                    root_gids.append(username)
+                    has_valid_shell = shell in valid_shells
+                    user_locked = shadow_status.get(username, {}).get('locked', True)
+                    if not user_locked and not has_valid_shell:
+                        shell_mismatch.append({'username': username, 'shell': shell, 'issue': 'active_password_no_valid_shell'})
 
-                uid_map.setdefault(uid, []).append(username)
+                    user_entries.append({
+                        'username': username,
+                        'uid': uid,
+                        'gid': gid,
+                        'shell': shell,
+                        'has_valid_shell': has_valid_shell,
+                        'locked': user_locked
+                    })
 
-                has_valid_shell = shell in valid_shells
-                user_locked = shadow_status.get(username, {}).get('locked', True)
-                if not user_locked and not has_valid_shell:
-                    shell_mismatch.append({'username': username, 'shell': shell, 'issue': 'active_password_no_valid_shell'})
+            dup_uids = {str(uid): ulist for uid, ulist in uid_map.items() if len(ulist) > 1}
 
-                user_entries.append({
-                    'username': username,
-                    'uid': uid,
-                    'gid': gid,
-                    'shell': shell,
-                    'has_valid_shell': has_valid_shell,
-                    'locked': user_locked
-                })
+            report = {
+                'root_uids': root_uids,
+                'root_gids': root_gids,
+                'duplicate_uids': dup_uids,
+                'shell_mismatches': shell_mismatch,
+                'all_users': [u['username'] for u in user_entries]
+            }
+            print(json.dumps(report))
+            PYEOF
+          register: audit_report_raw
+          changed_when: false
+          failed_when: false
 
-        dup_uids = {str(uid): ulist for uid, ulist in uid_map.items() if len(ulist) > 1}
+        - name: Parse security audit findings
+          ansible.builtin.set_fact:
+            audit_report: "{{ audit_report_raw.stdout | from_json }}"
+          when:
+            - audit_report_raw is defined
+            - (audit_report_raw.rc | default(1)) == 0
+            - (audit_report_raw.stdout | default('') | length) > 0
 
-        report = {
-            'root_uids': root_uids,
-            'root_gids': root_gids,
-            'duplicate_uids': dup_uids,
-            'shell_mismatches': shell_mismatch,
-            'all_users': [u['username'] for u in user_entries]
-        }
-        print(json.dumps(report))
-        PYEOF
-      register: audit_report_raw
-      changed_when: false
-      when:
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
+        # ---------------------------------------------------------------------
+        # STEP 3: DISPLAY CRITICAL SECURITY ALERTS
+        # ---------------------------------------------------------------------
+        - name: ALERT - Backdoor Root UID (UID 0) Users Found!
+          ansible.builtin.debug:
+            msg: "CRITICAL: Rogue UID 0 user detected on {{ inventory_hostname }}: {{ item }} (Potential Red Team Backdoor!)"
+          loop: "{{ audit_report.root_uids | default([]) }}"
+          when:
+            - audit_report is defined
+            - (audit_report.root_uids | default([]) | length) > 0
 
-    - name: Parse security audit findings
-      ansible.builtin.set_fact:
-        audit_report: "{{ audit_report_raw.stdout | from_json }}"
-      when:
-        - audit_report_raw is defined
-        - (audit_report_raw.rc | default(1)) == 0
-        - (audit_report_raw.stdout | default('') | length) > 0
+        - name: ALERT - Root GID (GID 0) Users Found
+          ansible.builtin.debug:
+            msg: "WARNING: User {{ item }} on {{ inventory_hostname }} has primary GID 0 (root group)!"
+          loop: "{{ audit_report.root_gids | default([]) }}"
+          when:
+            - audit_report is defined
+            - (audit_report.root_gids | default([]) | length) > 0
 
-    # -------------------------------------------------------------------------
-    # STEP 3: DISPLAY CRITICAL SECURITY ALERTS
-    # -------------------------------------------------------------------------
-    - name: ALERT - Backdoor Root UID (UID 0) Users Found!
-      ansible.builtin.debug:
-        msg: "CRITICAL: Rogue UID 0 user detected on {{ inventory_hostname }}: {{ item }} (Potential Red Team Backdoor!)"
-      loop: "{{ audit_report.root_uids | default([]) }}"
-      when:
-        - audit_report is defined
-        - (audit_report.root_uids | default([]) | length) > 0
+        - name: ALERT - Duplicate UIDs Found
+          ansible.builtin.debug:
+            msg: "WARNING: Duplicate UID {{ item.key }} shared by accounts: {{ item.value }}"
+          loop: "{{ audit_report.duplicate_uids | default({}) | dict2items }}"
+          when:
+            - audit_report is defined
+            - (audit_report.duplicate_uids | default({}) | length) > 0
 
-    - name: ALERT - Root GID (GID 0) Users Found
-      ansible.builtin.debug:
-        msg: "WARNING: User {{ item }} on {{ inventory_hostname }} has primary GID 0 (root group)!"
-      loop: "{{ audit_report.root_gids | default([]) }}"
-      when:
-        - audit_report is defined
-        - (audit_report.root_gids | default([]) | length) > 0
+        - name: ALERT - Active Accounts Without Valid Login Shell
+          ansible.builtin.debug:
+            msg: "NOTICE: User {{ item.username }} has an active password but shell '{{ item.shell }}' is not in /etc/shells"
+          loop: "{{ audit_report.shell_mismatches | default([]) }}"
+          when:
+            - audit_report is defined
+            - (audit_report.shell_mismatches | default([]) | length) > 0
 
-    - name: ALERT - Duplicate UIDs Found
-      ansible.builtin.debug:
-        msg: "WARNING: Duplicate UID {{ item.key }} shared by accounts: {{ item.value }}"
-      loop: "{{ audit_report.duplicate_uids | default({}) | dict2items }}"
-      when:
-        - audit_report is defined
-        - (audit_report.duplicate_uids | default({}) | length) > 0
+        # ---------------------------------------------------------------------
+        # STEP 4: REMEDIATE ROGUE UID 0 BACKDOORS (LOCK ACCOUNT & EXPIRE)
+        # ---------------------------------------------------------------------
+        - name: Neutralize Rogue UID 0 Backdoor Accounts (Lock Account & Expire)
+          ansible.builtin.command: "passwd -l {{ item }}"
+          loop: "{{ audit_report.root_uids | default([]) }}"
+          when:
+            - audit_report is defined
+            - shadow_stat.stat.exists | default(false)
+            - auto_remediate_backdoors | bool
+            - item not in (whitelist | default([]))
+            - item != 'root'
 
-    - name: ALERT - Active Accounts Without Valid Login Shell
-      ansible.builtin.debug:
-        msg: "NOTICE: User {{ item.username }} has an active password but shell '{{ item.shell }}' is not in /etc/shells"
-      loop: "{{ audit_report.shell_mismatches | default([]) }}"
-      when:
-        - audit_report is defined
-        - (audit_report.shell_mismatches | default([]) | length) > 0
+        # ---------------------------------------------------------------------
+        # STEP 5: PURGE BLACKLISTED USERS (FROM INVENTORY OR METHOD 2 CHOICES)
+        # ---------------------------------------------------------------------
+        - name: Delete blacklisted users from inventory
+          ansible.builtin.user:
+            name: "{{ item }}"
+            state: absent
+            remove: true
+          loop: "{{ blacklist | default([]) }}"
+          when:
+            - item not in (whitelist | default([]))
+            - item != 'root'
+            - item != (ansible_user | default('root'))
 
-    # -------------------------------------------------------------------------
-    # STEP 4: REMEDIATE ROGUE UID 0 BACKDOORS (LOCK ACCOUNT & EXPIRE)
-    # -------------------------------------------------------------------------
-    - name: Neutralize Rogue UID 0 Backdoor Accounts (Lock Account & Expire)
-      ansible.builtin.command: "passwd -l {{ item }}"
-      loop: "{{ audit_report.root_uids | default([]) }}"
-      when:
-        - audit_report is defined
-        - shadow_stat.stat.exists | default(false)
-        - auto_remediate_backdoors | bool
-        - item not in (whitelist | default([]))
-        - item != 'root'
-
-    # -------------------------------------------------------------------------
-    # STEP 5: PURGE BLACKLISTED USERS (FROM INVENTORY OR METHOD 2 CHOICES)
-    # -------------------------------------------------------------------------
-    - name: Delete blacklisted users from inventory
-      ansible.builtin.user:
-        name: "{{ item }}"
-        state: absent
-        remove: true
-      loop: "{{ blacklist | default([]) }}"
-      when:
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
-        - item not in (whitelist | default([]))
-        - item != 'root'
-        - item != (ansible_user | default('root'))
-
-    # -------------------------------------------------------------------------
-    # STEP 6: BATCH PASSWORD ROTATION (ONLY IN NON-INTERACTIVE / BATCH MODE)
-    # Skipped in default interactive Egg Candler mode to preserve operator choices.
-    # -------------------------------------------------------------------------
-    - name: Build target user rotation list (Batch Mode)
-      ansible.builtin.set_fact:
-        rotation_dict: >-
-          {%- if seed_val is defined and seed_val | length > 0 -%}
-            {%- set r = {} -%}
-            {%- for u in (user_passwords | default({})).keys() | list | union(['root']) -%}
-              {%- if u not in (blacklist | default([])) and u not in (no_rotate | default([])) and u not in (whitelist | default([])) -%}
-                {%- set _ = r.update({u: (((u ~ inventory_hostname ~ seed_val) | hash('sha256'))[:20] ~ 'B@LL5')}) -%}
+        # ---------------------------------------------------------------------
+        # STEP 6: BATCH PASSWORD ROTATION (ONLY IN NON-INTERACTIVE / BATCH MODE)
+        # ---------------------------------------------------------------------
+        - name: Build target user rotation list (Batch Mode)
+          ansible.builtin.set_fact:
+            rotation_dict: >-
+              {%- if seed_val is defined and seed_val | length > 0 -%}
+                {%- set r = {} -%}
+                {%- for u in (user_passwords | default({})).keys() | list | union(['root']) -%}
+                  {%- if u not in (blacklist | default([])) and u not in (no_rotate | default([])) and u not in (whitelist | default([])) -%}
+                    {%- set _ = r.update({u: (((u ~ inventory_hostname ~ seed_val) | hash('sha256'))[:20] ~ 'B@LL5')}) -%}
+                  {%- endif -%}
+                {%- endfor -%}
+                {{ r }}
+              {%- else -%}
+                {{ user_passwords | default({}) }}
               {%- endif -%}
-            {%- endfor -%}
-            {{ r }}
-          {%- else -%}
-            {{ user_passwords | default({}) }}
-          {%- endif -%}
-      when:
-        - run_batch_rotation | bool
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
+          when: run_batch_rotation | bool
+          no_log: true
 
-    - name: Apply Linux/BSD user passwords cleanly (Batch Mode)
-      ansible.builtin.user:
-        name: "{{ item.key }}"
-        password: "{{ item.value | password_hash('sha512') }}"
-        update_password: always
-      loop: "{{ rotation_dict | default({}) | dict2items }}"
-      when:
-        - run_batch_rotation | bool
-        - rotation_dict is defined
-        - item.value is defined
-        - item.value | length > 0
-        - item.key not in (blacklist | default([]))
-      no_log: true
+        - name: Apply Linux/BSD user passwords cleanly (Batch Mode)
+          ansible.builtin.user:
+            name: "{{ item.key }}"
+            password: "{{ item.value | password_hash('sha512') }}"
+            update_password: always
+          loop: "{{ rotation_dict | default({}) | dict2items }}"
+          when:
+            - run_batch_rotation | bool
+            - rotation_dict is defined
+            - item.value is defined
+            - item.value | length > 0
+            - item.key not in (blacklist | default([]))
+          register: batch_user_res
+          no_log: true
 
-    - name: Precompute new root/ansible_user session password if rotated (Batch Mode)
-      ansible.builtin.set_fact:
-        new_session_pass: "{{ rotation_dict[ansible_user | default('root')] }}"
-      when:
-        - run_batch_rotation | bool
-        - rotation_dict is defined
-        - (ansible_user | default('root')) in rotation_dict
+        - name: Record verified batch rotations for nest.yaml sync
+          ansible.builtin.set_fact:
+            batch_rotated_passwords: >-
+              {%- set d = {} -%}
+              {%- for res in (batch_user_res.results | default([])) -%}
+                {%- if not (res.failed | default(false)) and not (res.skipped | default(false)) -%}
+                  {%- set _ = d.update({res.item.key: res.item.value}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ d }}
+          when: run_batch_rotation | bool
+          no_log: true
 
-    - name: Update Ansible in-memory session credentials (Batch Mode)
-      ansible.builtin.set_fact:
-        ansible_password: "{{ new_session_pass }}"
-        ansible_become_password: "{{ new_session_pass }}"
-      when:
-        - run_batch_rotation | bool
-        - new_session_pass is defined
-      no_log: true
+        - name: Precompute new root/ansible_user session password if rotated (Batch Mode)
+          ansible.builtin.set_fact:
+            new_session_pass: "{{ batch_rotated_passwords[ansible_user | default('root')] }}"
+          when:
+            - run_batch_rotation | bool
+            - batch_rotated_passwords is defined
+            - (ansible_user | default('root')) in batch_rotated_passwords
+          no_log: true
 
-    - name: Mark Linux host completed
-      ansible.builtin.set_fact:
-        quail_host_ok: true
-      when:
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
-        - not (backup_dir_res.failed | default(false))
+        - name: Update Ansible in-memory session credentials (Batch Mode)
+          ansible.builtin.set_fact:
+            ansible_password: "{{ new_session_pass }}"
+            ansible_become_password: "{{ new_session_pass }}"
+          when:
+            - run_batch_rotation | bool
+            - new_session_pass is defined
+          no_log: true
 
-    - name: Report audit/rotation summary
-      ansible.builtin.debug:
-        msg: "Successfully audited {{ inventory_hostname }} (credentials verified and secured)."
-      when:
-        - backup_dir_res is defined
-        - not (backup_dir_res.unreachable | default(false))
+        - name: Mark Linux host completed
+          ansible.builtin.set_fact:
+            quail_host_ok: true
+
+        - name: Report audit/rotation summary
+          ansible.builtin.debug:
+            msg: "Successfully audited {{ inventory_hostname }} (credentials verified and secured)."
+
+      rescue:
+        - name: Handle Linux host timeout or failure gracefully
+          ansible.builtin.debug:
+            msg: "[!] Skipping {{ inventory_hostname }} after timeout or execution error."
 
 
 # =============================================================================
-# PLAY 3: RECAP & OPERATOR ALERT FOR TIMED OUT / FAILED LINUX HOSTS
+# PLAY 3: SYNC BATCH ROTATIONS TO NEST.YAML & REPORT TIMED-OUT HOSTS
 # =============================================================================
-- name: "Phase 2A: Audit & Rotation Status Alert"
+- name: "Phase 2A: Sync Batch Credentials & Status Alert"
   hosts: localhost
   connection: local
   gather_facts: false
@@ -415,6 +416,35 @@
     - users
     - linux_passwords
   tasks:
+    - name: Build nest.yaml Linux batch credential payload
+      ansible.builtin.set_fact:
+        lin_sync_payload: >-
+          {%- set hosts_out = {} -%}
+          {%- for h in (groups['linux'] | default([])) -%}
+            {%- set hv = hostvars[h] | default({}) -%}
+            {%- if hv.quail_host_ok | default(false) and (hv.batch_rotated_passwords | default({}) | length > 0) -%}
+              {%- set entry = {'user_passwords': hv.batch_rotated_passwords} -%}
+              {%- if hv.new_session_pass is defined -%}
+                {%- set _ = entry.update({'ansible_password': hv.new_session_pass}) -%}
+              {%- endif -%}
+              {%- set _ = hosts_out.update({h: entry}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'hosts': hosts_out} }}
+      no_log: true
+
+    - name: Synchronize batch-rotated Linux passwords to nest.yaml
+      ansible.builtin.command: "{{ ansible_playbook_python }} {{ playbook_dir }}/../SCRIPTS/update_nest_passwords.py -"
+      args:
+        stdin: "{{ lin_sync_payload | to_json }}"
+      environment:
+        NEST_PATH: "{{ playbook_dir }}/../nest.yaml"
+      when: (lin_sync_payload.hosts | length) > 0
+      no_log: true
+
+    - name: Reload inventory from nest.yaml
+      ansible.builtin.meta: refresh_inventory
+
     - name: Evaluate completed vs skipped Linux hosts
       ansible.builtin.set_fact:
         skipped_linux: >-

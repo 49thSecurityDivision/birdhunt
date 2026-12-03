@@ -16,29 +16,79 @@
 - name: Create and distribute SSH keys for Linux hosts
   hosts: linux
   remote_user: root
+  gather_facts: false
+  ignore_unreachable: true
 
   tasks:
-    # 2. Tells Ansible to run this step locally on the jump box, not the remote router
-    - name: Generate a unique ed25519 SSH keypair locally for each host
-      delegate_to: localhost
-      community.crypto.openssh_keypair:
-        # 3. Save the private key on the jump box, naming it after the current target machine
-        path: "~/.ssh/id_ed25519_{{ inventory_hostname }}"
-        # 4. Use the secure ed25519 cryptographic algorithm
-        type: ed25519
-        # 5. Generate a unique passphrase to protect the private key using MD5 hash logic
-        passphrase: "{{ 'root' ~ inventory_hostname ~ passphrase | hash('md5') }}"
-        # 6. Does not overwrite the key if one already exists, prevents lockouts
-        force: no
-      # 7. Save the output including the public key into a temp variable 'ssh_key'
-      register: ssh_key
+    - name: Mark targeted Linux hosts
+      ansible.builtin.set_fact:
+        sshkey_targeted: true
 
-    # 8. Pushes public key across the network to target machines
-    - name: Push the public key to the remote host's authorized_keys
-      ansible.posix.authorized_key:
-        # 9. Places it in root user's authorized_keys profile
-        user: root
-        # 10. Ensures the key exists in the file (adds if missing, does nothing if already there)
-        state: present
-        # 11. Takes the public key text from the temporary variable and inject it
-        key: "{{ ssh_key.public_key }}"
+    - name: Preflight SSH reachability check
+      ansible.builtin.ping:
+      timeout: 15
+      register: sshkey_preflight
+      ignore_errors: true
+
+    - name: Skip unreachable or timed-out Linux hosts immediately
+      ansible.builtin.meta: end_host
+      when: sshkey_preflight.unreachable | default(false) or sshkey_preflight.failed | default(false)
+
+    - name: SSH Key Generation & Distribution Block (60s Task Timeout)
+      block:
+        # 2. Tells Ansible to run this step locally on the jump box, not the remote router
+        - name: Generate a unique ed25519 SSH keypair locally for each host
+          delegate_to: localhost
+          community.crypto.openssh_keypair:
+            # 3. Save the private key on the jump box, naming it after the current target machine
+            path: "~/.ssh/id_ed25519_{{ inventory_hostname }}"
+            # 4. Use the secure ed25519 cryptographic algorithm
+            type: ed25519
+            # 5. Generate a unique passphrase to protect the private key using MD5 hash logic
+            passphrase: "{{ 'root' ~ inventory_hostname ~ passphrase | hash('md5') }}"
+            # 6. Does not overwrite the key if one already exists, prevents lockouts
+            force: no
+          # 7. Save the output including the public key into a temp variable 'ssh_key'
+          register: ssh_key
+
+        # 8. Pushes public key across the network to target machines
+        - name: Push the public key to the remote host's authorized_keys
+          ansible.posix.authorized_key:
+            # 9. Places it in root user's authorized_keys profile
+            user: root
+            # 10. Ensures the key exists in the file (adds if missing, does nothing if already there)
+            state: present
+            # 11. Takes the public key text from the temporary variable and inject it
+            key: "{{ ssh_key.public_key }}"
+
+        - name: Mark SSH keygen completed
+          ansible.builtin.set_fact:
+            sshkey_ok: true
+
+      rescue:
+        - name: Handle SSH keygen timeout or failure gracefully
+          ansible.builtin.debug:
+            msg: "[!] Skipping {{ inventory_hostname }} after timeout or failure in ssh_keygen."
+
+
+- name: SSH Key Distribution Status Alert
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Evaluate skipped hosts
+      ansible.builtin.set_fact:
+        skipped_sshkey: >-
+          {{
+            hostvars | dict2items
+            | selectattr('value.sshkey_targeted', 'defined')
+            | rejectattr('value.sshkey_ok', 'defined')
+            | map(attribute='key') | list
+          }}
+
+    - name: ALERT - Report Skipped or Timed-Out Hosts
+      ansible.builtin.debug:
+        msg: |
+          [!] CRITICAL ALERT: The following hosts timed out or failed in ssh_keygen: {{ skipped_sshkey | join(', ') }}
+          Retry: ansible-playbook playbooks/ssh_keygen.yml -e "passphrase=YOUR_PASS" --limit "{{ skipped_sshkey | join(',') }}"
+      when: (skipped_sshkey | length) > 0

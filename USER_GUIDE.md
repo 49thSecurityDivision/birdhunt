@@ -158,7 +158,7 @@ ansible-playbook playbooks/turkey.yml -e "seed_val=${SEED}" --tags ad
 ```
 * **Domain Controllers:** Automatically detects DC role, rotates enabled AD users (`SHA256(SamAccountName + NetBIOSDomain + SEED)[:20] + "B@LL5"`), skips `krbtgt` / machine accounts (`*$`) / SPN service accounts / `whitelist`, and exports rotated credentials to **`credentials/ad_credentials_<DC>.csv`** on the Jumpbox.
 * **Member Servers & Workstations:** Disables `Guest` and rotates local enabled users + `Administrator` (`SHA256(user + host + SEED) + "B@LL5"`).
-* **Important Note:** `turkey.yml` updates `ansible_password` **in memory** during its run. If you run subsequent standalone playbooks (`partridge.yml`, `guineafowl.yml`) later, either run everything together via `birdshot.yml`, update `ansible_password` in `nest.yaml`, or pass `-e "ansible_password=<NEW_PASS>"`.
+* **Automatic `nest.yaml` Synchronization:** Every rotated password (Active Directory domain users, domain-joined member server `ansible_password`, and local Windows accounts) is automatically written back into [`nest.yaml`](file:///Users/matt/Desktop/BirdHunt/nest.yaml) under `user_passwords:` and `ansible_password:` so subsequent playbooks and `win_ping` commands work seamlessly.
 
 ---
 
@@ -183,7 +183,16 @@ ansible-playbook playbooks/partridge.yml
 ```bash
 ansible-playbook playbooks/guineafowl.yml
 ```
-* Deploys Wazuh Manager/Indexer/Dashboard on the Jumpbox (credentials saved to `wazuh_credentials.txt`), offline `.deb`/`.rpm`/`.msi` agents, and Sysmon64 with SwiftOnSecurity baseline config.
+* Deploys Wazuh Manager/Indexer/Dashboard on the Jumpbox (credentials saved to `wazuh_credentials.txt` and synced to `nest.yaml` under `jumpbox`), offline `.deb`/`.rpm`/`.msi` agents, and Sysmon64 with SwiftOnSecurity baseline config.
+
+---
+
+## Global Timeout & Resilience Guarantees
+
+Every playbook (`snipe`, `quail`, `turkey`, `partridge`, `pheasant`, `guineafowl`, `balrog_observability`, `ssh_keygen`) enforces:
+1. **15s Preflight Check:** Unreachable hosts exit cleanly at the start without stalling other machines.
+2. **60s Per-Task Timeout (`task_timeout = 60` in `ansible.cfg`):** Any remote task hanging over 60 seconds is automatically terminated and rescued (`block`/`rescue`) so the fleet keeps moving. *(Only interactive Egg Candler prompting and local Wazuh Manager installation run with `timeout: 0`.)*
+3. **End-of-Run Alert Banner:** Any timed-out or unreachable host is reported at the end with the exact `--limit` retry command.
 
 ---
 

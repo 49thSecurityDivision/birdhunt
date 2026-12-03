@@ -46,17 +46,36 @@
       failed_when: false
       changed_when: false
 
-    - name: Download Wazuh 4.9 All-in-One Installation Assistant
+    - name: Check if staged offline wazuh-install.sh exists
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/files/wazuh-install.sh"
+      register: staged_wazuh_installer
+      when: manager_status.rc != 0
+
+    - name: Copy staged offline Wazuh 4.9 Installation Assistant
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/files/wazuh-install.sh"
+        dest: /tmp/wazuh-install.sh
+        mode: "0755"
+      when:
+        - manager_status.rc != 0
+        - staged_wazuh_installer.stat.exists | default(false)
+
+    - name: Download Wazuh 4.9 All-in-One Installation Assistant (online fallback)
       ansible.builtin.get_url:
         url: "https://packages.wazuh.com/{{ wazuh_version }}/wazuh-install.sh"
         dest: /tmp/wazuh-install.sh
         mode: "0755"
-      when: manager_status.rc != 0
+      timeout: 20
+      when:
+        - manager_status.rc != 0
+        - not (staged_wazuh_installer.stat.exists | default(false))
 
     - name: Run Wazuh All-in-One Installer (Manager, Indexer, Dashboard)
       ansible.builtin.command: bash /tmp/wazuh-install.sh -a -i
       args:
         chdir: /tmp
+      timeout: 0
       register: wazuh_install_out
       when: manager_status.rc != 0
 
@@ -68,6 +87,35 @@
         - manager_status.rc != 0
         - wazuh_install_out is changed
       failed_when: false
+
+    - name: Sync Wazuh Dashboard admin password to nest.yaml if present
+      ansible.builtin.shell: |
+        PYBIN="{{ ansible_playbook_python }}"
+        CRED_FILE="{{ playbook_dir }}/../wazuh_credentials.txt"
+        if [ -f "$CRED_FILE" ]; then
+          "$PYBIN" - <<'PYEOF'
+        import json, os, re, subprocess
+        cred_path = os.path.abspath(os.path.join("{{ playbook_dir }}", "..", "wazuh_credentials.txt"))
+        with open(cred_path) as f:
+            txt = f.read()
+        m = re.search(r"User:\s*admin\s*\n\s*Password:\s*(\S+)", txt)
+        if not m:
+            m = re.search(r"wazuh_admin[^\n]*:\s*(\S+)", txt)
+        if m:
+            payload = {"hosts": {"localhost": {"user_passwords": {"wazuh_admin": m.group(1)}}}}
+            subprocess.run(
+                ["{{ ansible_playbook_python }}", "{{ playbook_dir }}/../SCRIPTS/update_nest_passwords.py", "-"],
+                input=json.dumps(payload),
+                text=True,
+                env={**os.environ, "NEST_PATH": "{{ playbook_dir }}/../nest.yaml"},
+                check=False,
+            )
+        PYEOF
+        fi
+      become: false
+      changed_when: false
+      failed_when: false
+      no_log: true
 
     - name: Ensure Wazuh Manager service is enabled and started
       ansible.builtin.service:
@@ -149,7 +197,8 @@
 - name: Deploy Wazuh Agent to Linux Hosts
   hosts: linux
   remote_user: root
-  gather_facts: true
+  gather_facts: false
+  ignore_unreachable: true
   vars:
     wazuh_manager_ip: "{{ hostvars['localhost']['resolved_manager_ip'] }}"
     wazuh_agent_version: "4.9.0-1"
@@ -160,112 +209,145 @@
       ansible.builtin.service:
         name: wazuh-agent
         state: restarted
+      ignore_errors: true
 
   tasks:
-    - name: Check whether the Wazuh agent is already installed
-      ansible.builtin.stat:
-        path: /var/ossec/bin/wazuh-control
-      register: ossec_bin
+    - name: Mark targeted Linux hosts
+      ansible.builtin.set_fact:
+        guineafowl_lin_targeted: true
 
-    - name: Copy Wazuh agent .deb to host (Debian/Ubuntu)
-      ansible.builtin.copy:
-        src: "{{ files_dir }}/wazuh-agent_{{ wazuh_agent_version }}_amd64.deb"
-        dest: /tmp/wazuh-agent.deb
-      when:
-        - ansible_os_family == "Debian"
-        - not ossec_bin.stat.exists
+    - name: Preflight SSH reachability check
+      ansible.builtin.ping:
+      timeout: 15
+      register: gf_lin_preflight
+      ignore_errors: true
 
-    - name: Install Wazuh agent from local .deb (Debian/Ubuntu)
-      ansible.builtin.apt:
-        deb: /tmp/wazuh-agent.deb
-      when:
-        - ansible_os_family == "Debian"
-        - not ossec_bin.stat.exists
-      notify: restart wazuh-agent
+    - name: Skip unreachable or timed-out Linux hosts immediately
+      ansible.builtin.meta: end_host
+      when: gf_lin_preflight.unreachable | default(false) or gf_lin_preflight.failed | default(false)
 
-    - name: Copy Wazuh agent .rpm to host (RHEL/CentOS/Rocky/Fedora)
-      ansible.builtin.copy:
-        src: "{{ files_dir }}/wazuh-agent-{{ wazuh_agent_version }}.x86_64.rpm"
-        dest: /tmp/wazuh-agent.rpm
-      when:
-        - ansible_os_family == "RedHat"
-        - not ossec_bin.stat.exists
+    - name: Linux Wazuh Agent Deployment Block (60s Task Timeout)
+      block:
+        - name: Gather Linux OS facts
+          ansible.builtin.gather_facts:
+          timeout: 20
 
-    - name: Install Wazuh agent from local .rpm (RHEL/CentOS/Rocky/Fedora)
-      ansible.builtin.dnf:
-        name: /tmp/wazuh-agent.rpm
-        disable_gpg_check: true
-      when:
-        - ansible_os_family == "RedHat"
-        - not ossec_bin.stat.exists
-      notify: restart wazuh-agent
+        - name: Check whether the Wazuh agent is already installed
+          ansible.builtin.stat:
+            path: /var/ossec/bin/wazuh-control
+          register: ossec_bin
 
-    - name: Configure Linux ossec.conf with Manager IP and Real-Time FIM
-      ansible.builtin.copy:
-        dest: /var/ossec/etc/ossec.conf
-        owner: root
-        group: wazuh
-        mode: "0640"
-        content: |
-          <ossec_config>
-            <client>
-              <server>
-                <address>{{ wazuh_manager_ip }}</address>
-                <port>1514</port>
-                <protocol>tcp</protocol>
-              </server>
-              <auto_restart>yes</auto_restart>
-              <enrollment>
-                <enabled>yes</enabled>
-                <agent_name>{{ inventory_hostname }}</agent_name>
-              </enrollment>
-            </client>
+        - name: Copy Wazuh agent .deb to host (Debian/Ubuntu)
+          ansible.builtin.copy:
+            src: "{{ files_dir }}/wazuh-agent_{{ wazuh_agent_version }}_amd64.deb"
+            dest: /tmp/wazuh-agent.deb
+          when:
+            - ansible_os_family == "Debian"
+            - not ossec_bin.stat.exists
 
-            <syscheck>
-              <disabled>no</disabled>
-              <frequency>300</frequency>
-              <scan_on_start>yes</scan_on_start>
-              <directories check_all="yes" realtime="yes" report_changes="yes">/etc,/usr/bin,/usr/sbin,/bin,/sbin</directories>
-              <directories check_all="yes" realtime="yes" report_changes="yes">/root,/home,/var/www,/opt</directories>
-              <ignore>/etc/mtab</ignore>
-              <ignore>/etc/hosts.deny</ignore>
-            </syscheck>
+        - name: Install Wazuh agent from local .deb (Debian/Ubuntu)
+          ansible.builtin.apt:
+            deb: /tmp/wazuh-agent.deb
+          when:
+            - ansible_os_family == "Debian"
+            - not ossec_bin.stat.exists
+          notify: restart wazuh-agent
 
-            <localfile>
-              <log_format>syslog</log_format>
-              <location>/var/log/auth.log</location>
-            </localfile>
-            <localfile>
-              <log_format>syslog</log_format>
-              <location>/var/log/secure</location>
-            </localfile>
-            <localfile>
-              <log_format>syslog</log_format>
-              <location>/var/log/syslog</location>
-            </localfile>
-            <localfile>
-              <log_format>syslog</log_format>
-              <location>/var/log/messages</location>
-            </localfile>
-            <localfile>
-              <log_format>audit</log_format>
-              <location>/var/log/audit/audit.log</location>
-            </localfile>
-          </ossec_config>
-      notify: restart wazuh-agent
+        - name: Copy Wazuh agent .rpm to host (RHEL/CentOS/Rocky/Fedora)
+          ansible.builtin.copy:
+            src: "{{ files_dir }}/wazuh-agent-{{ wazuh_agent_version }}.x86_64.rpm"
+            dest: /tmp/wazuh-agent.rpm
+          when:
+            - ansible_os_family == "RedHat"
+            - not ossec_bin.stat.exists
 
-    - name: Ensure Wazuh Agent is enabled and running
-      ansible.builtin.service:
-        name: wazuh-agent
-        state: started
-        enabled: true
+        - name: Install Wazuh agent from local .rpm (RHEL/CentOS/Rocky/Fedora)
+          ansible.builtin.dnf:
+            name: /tmp/wazuh-agent.rpm
+            disable_gpg_check: true
+          when:
+            - ansible_os_family == "RedHat"
+            - not ossec_bin.stat.exists
+          notify: restart wazuh-agent
+
+        - name: Configure Linux ossec.conf with Manager IP and Real-Time FIM
+          ansible.builtin.copy:
+            dest: /var/ossec/etc/ossec.conf
+            owner: root
+            group: wazuh
+            mode: "0640"
+            content: |
+              <ossec_config>
+                <client>
+                  <server>
+                    <address>{{ wazuh_manager_ip }}</address>
+                    <port>1514</port>
+                    <protocol>tcp</protocol>
+                  </server>
+                  <auto_restart>yes</auto_restart>
+                  <enrollment>
+                    <enabled>yes</enabled>
+                    <agent_name>{{ inventory_hostname }}</agent_name>
+                  </enrollment>
+                </client>
+
+                <syscheck>
+                  <disabled>no</disabled>
+                  <frequency>300</frequency>
+                  <scan_on_start>yes</scan_on_start>
+                  <directories check_all="yes" realtime="yes" report_changes="yes">/etc,/usr/bin,/usr/sbin,/bin,/sbin</directories>
+                  <directories check_all="yes" realtime="yes" report_changes="yes">/root,/home,/var/www,/opt</directories>
+                  <ignore>/etc/mtab</ignore>
+                  <ignore>/etc/hosts.deny</ignore>
+                </syscheck>
+
+                <localfile>
+                  <log_format>syslog</log_format>
+                  <location>/var/log/auth.log</location>
+                </localfile>
+                <localfile>
+                  <log_format>syslog</log_format>
+                  <location>/var/log/secure</location>
+                </localfile>
+                <localfile>
+                  <log_format>syslog</log_format>
+                  <location>/var/log/syslog</location>
+                </localfile>
+                <localfile>
+                  <log_format>syslog</log_format>
+                  <location>/var/log/messages</location>
+                </localfile>
+                <localfile>
+                  <log_format>audit</log_format>
+                  <location>/var/log/audit/audit.log</location>
+                </localfile>
+              </ossec_config>
+          when: ansible_os_family in ["Debian", "RedHat"]
+          notify: restart wazuh-agent
+
+        - name: Ensure Wazuh Agent is enabled and running
+          ansible.builtin.service:
+            name: wazuh-agent
+            state: started
+            enabled: true
+          when: ansible_os_family in ["Debian", "RedHat"]
+
+        - name: Mark Linux Wazuh deployment completed
+          ansible.builtin.set_fact:
+            guineafowl_lin_ok: true
+
+      rescue:
+        - name: Handle Linux Wazuh timeout or failure gracefully
+          ansible.builtin.debug:
+            msg: "[!] Skipping {{ inventory_hostname }} after timeout or failure in Guineafowl."
 
 # =============================================================================
 # PLAY 4: DEPLOY SYSMON & WAZUH AGENT TO WINDOWS HOSTS (offline, from jumpbox)
 # =============================================================================
 - name: Deploy Wazuh Agent and Sysmon to Windows
   hosts: windows
-  gather_facts: true
+  gather_facts: false
+  ignore_unreachable: true
   vars:
     wazuh_manager_ip: "{{ hostvars['localhost']['resolved_manager_ip'] }}"
     wazuh_agent_version: "4.9.0-1"
@@ -276,109 +358,179 @@
       ansible.windows.win_service:
         name: Wazuh
         state: restarted
+      ignore_errors: true
 
   tasks:
-    - name: Create staging directory C:\Tools
-      ansible.windows.win_file:
-        path: C:\Tools
-        state: directory
+    - name: Mark targeted Windows hosts
+      ansible.builtin.set_fact:
+        guineafowl_win_targeted: true
 
-    - name: Copy Sysmon64 from jumpbox
-      ansible.windows.win_copy:
-        src: "{{ files_dir }}/Sysmon64.exe"
-        dest: C:\Tools\Sysmon64.exe
+    - name: Preflight WinRM reachability check
+      ansible.windows.win_ping:
+      timeout: 15
+      register: gf_win_preflight
+      ignore_errors: true
 
-    - name: Copy Sysmon config from jumpbox
-      ansible.windows.win_copy:
-        src: "{{ files_dir }}/sysmonconfig.xml"
-        dest: C:\Tools\sysmonconfig.xml
-      register: sysmon_cfg
+    - name: Skip unreachable or timed-out Windows hosts immediately
+      ansible.builtin.meta: end_host
+      when: gf_win_preflight.unreachable | default(false) or gf_win_preflight.failed | default(false)
 
-    - name: Check whether Sysmon is already installed
-      ansible.windows.win_service_info:
-        name: Sysmon64
-      register: sysmon_svc
+    - name: Windows Sysmon & Wazuh Deployment Block (60s Task Timeout)
+      block:
+        - name: Gather Windows OS facts
+          ansible.builtin.gather_facts:
+          timeout: 20
 
-    - name: Install Sysmon service (fresh install)
-      ansible.windows.win_command: C:\Tools\Sysmon64.exe -accepteula -i C:\Tools\sysmonconfig.xml
-      when: not sysmon_svc.exists
+        - name: Create staging directory C:\Tools
+          ansible.windows.win_file:
+            path: C:\Tools
+            state: directory
 
-    - name: Reload Sysmon config (already installed, config changed)
-      ansible.windows.win_command: C:\Tools\Sysmon64.exe -c C:\Tools\sysmonconfig.xml
-      when:
-        - sysmon_svc.exists
-        - sysmon_cfg is changed
+        - name: Copy Sysmon64 from jumpbox
+          ansible.windows.win_copy:
+            src: "{{ files_dir }}/Sysmon64.exe"
+            dest: C:\Tools\Sysmon64.exe
 
-    - name: Ensure Sysmon service is running and automatic
-      ansible.windows.win_service:
-        name: Sysmon64
-        state: started
-        start_mode: auto
+        - name: Copy Sysmon config from jumpbox
+          ansible.windows.win_copy:
+            src: "{{ files_dir }}/sysmonconfig.xml"
+            dest: C:\Tools\sysmonconfig.xml
+          register: sysmon_cfg
 
-    - name: Increase Sysmon Operational log size to 1 GB
-      ansible.windows.win_command: wevtutil sl Microsoft-Windows-Sysmon/Operational /ms:1073741824
-      changed_when: false
+        - name: Check whether Sysmon is already installed
+          ansible.windows.win_service_info:
+            name: Sysmon64
+          register: sysmon_svc
 
-    - name: Copy Wazuh Agent MSI from jumpbox
-      ansible.windows.win_copy:
-        src: "{{ files_dir }}/wazuh-agent-{{ wazuh_agent_version }}.msi"
-        dest: C:\Tools\wazuh-agent.msi
+        - name: Install Sysmon service (fresh install)
+          ansible.windows.win_command: C:\Tools\Sysmon64.exe -accepteula -i C:\Tools\sysmonconfig.xml
+          when: not sysmon_svc.exists
 
-    - name: Install Wazuh Agent MSI
-      ansible.windows.win_package:
-        path: C:\Tools\wazuh-agent.msi
-        arguments: /q WAZUH_MANAGER="{{ wazuh_manager_ip }}" WAZUH_AGENT_NAME="{{ inventory_hostname }}"
-        state: present
-      notify: restart wazuh agent
+        - name: Reload Sysmon config (already installed, config changed)
+          ansible.windows.win_command: C:\Tools\Sysmon64.exe -c C:\Tools\sysmonconfig.xml
+          when:
+            - sysmon_svc.exists
+            - sysmon_cfg is changed
 
-    - name: Update ossec.conf for Sysmon ingestion and FIM
-      ansible.windows.win_copy:
-        dest: C:\Program Files (x86)\ossec-agent\ossec.conf
-        content: |
-          <ossec_config>
-            <client>
-              <server>
-                <address>{{ wazuh_manager_ip }}</address>
-                <port>1514</port>
-                <protocol>tcp</protocol>
-              </server>
-              <auto_restart>yes</auto_restart>
-              <enrollment>
-                <enabled>yes</enabled>
-                <agent_name>{{ inventory_hostname }}</agent_name>
-              </enrollment>
-            </client>
+        - name: Ensure Sysmon service is running and automatic
+          ansible.windows.win_service:
+            name: Sysmon64
+            state: started
+            start_mode: auto
 
-            <syscheck>
-              <disabled>no</disabled>
-              <frequency>300</frequency>
-              <scan_on_start>yes</scan_on_start>
-              <directories check_all="yes" realtime="yes">C:\Windows\System32\drivers\etc</directories>
-              <directories check_all="yes" realtime="yes">C:\inetpub\wwwroot</directories>
-              <directories check_all="yes" realtime="yes">C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup</directories>
-            </syscheck>
+        - name: Increase Sysmon Operational log size to 1 GB
+          ansible.windows.win_command: wevtutil sl Microsoft-Windows-Sysmon/Operational /ms:1073741824
+          changed_when: false
 
-            <!-- Ingest Sysmon Events -->
-            <localfile>
-              <location>Microsoft-Windows-Sysmon/Operational</location>
-              <log_format>eventchannel</log_format>
-            </localfile>
+        - name: Copy Wazuh Agent MSI from jumpbox
+          ansible.windows.win_copy:
+            src: "{{ files_dir }}/wazuh-agent-{{ wazuh_agent_version }}.msi"
+            dest: C:\Tools\wazuh-agent.msi
 
-            <!-- Ingest Security & System Event Logs -->
-            <localfile>
-              <location>Security</location>
-              <log_format>eventchannel</log_format>
-              <query>Event/System[EventID != 5145 and EventID != 5156]</query>
-            </localfile>
-            <localfile>
-              <location>System</location>
-              <log_format>eventchannel</log_format>
-            </localfile>
-          </ossec_config>
-      notify: restart wazuh agent
+        - name: Install Wazuh Agent MSI
+          ansible.windows.win_package:
+            path: C:\Tools\wazuh-agent.msi
+            arguments: /q WAZUH_MANAGER="{{ wazuh_manager_ip }}" WAZUH_AGENT_NAME="{{ inventory_hostname }}"
+            state: present
+          notify: restart wazuh agent
 
-    - name: Ensure Wazuh Agent service is running and automatic
-      ansible.windows.win_service:
-        name: Wazuh
-        state: started
-        start_mode: auto
+        - name: Update ossec.conf for Sysmon ingestion and FIM
+          ansible.windows.win_copy:
+            dest: C:\Program Files (x86)\ossec-agent\ossec.conf
+            content: |
+              <ossec_config>
+                <client>
+                  <server>
+                    <address>{{ wazuh_manager_ip }}</address>
+                    <port>1514</port>
+                    <protocol>tcp</protocol>
+                  </server>
+                  <auto_restart>yes</auto_restart>
+                  <enrollment>
+                    <enabled>yes</enabled>
+                    <agent_name>{{ inventory_hostname }}</agent_name>
+                  </enrollment>
+                </client>
+
+                <syscheck>
+                  <disabled>no</disabled>
+                  <frequency>300</frequency>
+                  <scan_on_start>yes</scan_on_start>
+                  <directories check_all="yes" realtime="yes">C:\Windows\System32\drivers\etc</directories>
+                  <directories check_all="yes" realtime="yes">C:\inetpub\wwwroot</directories>
+                  <directories check_all="yes" realtime="yes">C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup</directories>
+                </syscheck>
+
+                <!-- Ingest Sysmon Events -->
+                <localfile>
+                  <location>Microsoft-Windows-Sysmon/Operational</location>
+                  <log_format>eventchannel</log_format>
+                </localfile>
+
+                <!-- Ingest Security & System Event Logs -->
+                <localfile>
+                  <location>Security</location>
+                  <log_format>eventchannel</log_format>
+                  <query>Event/System[EventID != 5145 and EventID != 5156]</query>
+                </localfile>
+                <localfile>
+                  <location>System</location>
+                  <log_format>eventchannel</log_format>
+                </localfile>
+              </ossec_config>
+          notify: restart wazuh agent
+
+        - name: Ensure Wazuh Agent service is running and automatic
+          ansible.windows.win_service:
+            name: Wazuh
+            state: started
+            start_mode: auto
+
+        - name: Mark Windows Wazuh deployment completed
+          ansible.builtin.set_fact:
+            guineafowl_win_ok: true
+
+      rescue:
+        - name: Handle Windows Wazuh timeout or failure gracefully
+          ansible.builtin.debug:
+            msg: "[!] Skipping {{ inventory_hostname }} after timeout or failure in Guineafowl."
+
+
+# =============================================================================
+# PLAY 5: RECAP & OPERATOR ALERT FOR TIMED OUT / FAILED HOSTS
+# =============================================================================
+- name: "Phase 4: Wazuh & Sysmon Deployment Alert"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Evaluate completed vs skipped hosts
+      ansible.builtin.set_fact:
+        skipped_gf_lin: >-
+          {{
+            hostvars | dict2items
+            | selectattr('value.guineafowl_lin_targeted', 'defined')
+            | rejectattr('value.guineafowl_lin_ok', 'defined')
+            | map(attribute='key') | list
+          }}
+        skipped_gf_win: >-
+          {{
+            hostvars | dict2items
+            | selectattr('value.guineafowl_win_targeted', 'defined')
+            | rejectattr('value.guineafowl_win_ok', 'defined')
+            | map(attribute='key') | list
+          }}
+
+    - name: ALERT - Report Skipped or Timed-Out Hosts
+      ansible.builtin.debug:
+        msg: |
+          =====================================================================
+          [!] CRITICAL OPERATOR ALERT: THE FOLLOWING HOST(S) TIMED OUT OR FAILED IN GUINEAFOWL:
+          {% for h in (skipped_gf_lin + skipped_gf_win) %}
+            • {{ h }} (IP: {{ hostvars[h].ansible_host | default('unknown') }})
+          {% endfor %}
+          These hosts were skipped so deployment could continue cleanly.
+          Retry them once resolved:
+              ansible-playbook playbooks/guineafowl.yml --limit "{{ (skipped_gf_lin + skipped_gf_win) | join(',') }}"
+          =====================================================================
+      when: ((skipped_gf_lin | length) + (skipped_gf_win | length)) > 0

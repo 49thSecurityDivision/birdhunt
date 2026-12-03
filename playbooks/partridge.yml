@@ -1,14 +1,16 @@
 ---
 # =============================================================================
-# WINDOWS DEFENSIVE TOOLING DEPLOYMENT
+# WINDOWS DEFENSIVE TOOLING DEPLOYMENT (PARTRIDGE)
 #
 # Downloads Sysinternals Suite and Malwarebytes offline installer,
 # extracts Sysinternals to C:\Tools\Sysinternals, and adds it to the system PATH.
+# Enforces preflight reachability, 60s task timeout, auto-skip, and alerts.
 # =============================================================================
 
 - name: Download Sysinternals Suite and Malwarebytes for Windows
   hosts: windows
   gather_facts: false
+  ignore_unreachable: true
   vars:
     download_dir: 'C:\Temp\Installers'
     sysinternals_dir: 'C:\Tools\Sysinternals'
@@ -16,34 +18,89 @@
     malwarebytes_url: 'https://downloads.malwarebytes.com/file/mb5_offline'
 
   tasks:
-    - name: Ensure download and target directories exist
-      ansible.windows.win_file:
-        path: "{{ item }}"
-        state: directory
-      loop:
-        - "{{ download_dir }}"
-        - "{{ sysinternals_dir }}"
+    - name: Mark targeted Windows hosts
+      ansible.builtin.set_fact:
+        partridge_targeted: true
 
-    - name: Download Sysinternals Suite ZIP archive
-      ansible.windows.win_get_url:
-        url: "{{ sysinternals_url }}"
-        dest: "{{ download_dir }}\\SysinternalsSuite.zip"
-        force: false
+    - name: Preflight WinRM reachability check
+      ansible.windows.win_ping:
+      timeout: 15
+      register: partridge_preflight
+      ignore_errors: true
 
-    - name: Extract Sysinternals Suite to target directory
-      community.windows.win_unzip:
-        src: "{{ download_dir }}\\SysinternalsSuite.zip"
-        dest: "{{ sysinternals_dir }}"
+    - name: Skip unreachable or timed-out Windows hosts immediately
+      ansible.builtin.meta: end_host
+      when: partridge_preflight.unreachable | default(false) or partridge_preflight.failed | default(false)
 
-    - name: Add Sysinternals directory to system PATH
-      ansible.windows.win_path:
-        elements:
-          - "{{ sysinternals_dir }}"
-        scope: machine
-        state: present
+    - name: Windows Tooling Deployment Block (60s Task Timeout)
+      block:
+        - name: Ensure download and target directories exist
+          ansible.windows.win_file:
+            path: "{{ item }}"
+            state: directory
+          loop:
+            - "{{ download_dir }}"
+            - "{{ sysinternals_dir }}"
 
-    - name: Download Malwarebytes offline installer
-      ansible.windows.win_get_url:
-        url: "{{ malwarebytes_url }}"
-        dest: "{{ download_dir }}\\MBSetup.exe"
-        force: false
+        - name: Download Sysinternals Suite ZIP archive
+          ansible.windows.win_get_url:
+            url: "{{ sysinternals_url }}"
+            dest: "{{ download_dir }}\\SysinternalsSuite.zip"
+            force: false
+
+        - name: Extract Sysinternals Suite to target directory
+          community.windows.win_unzip:
+            src: "{{ download_dir }}\\SysinternalsSuite.zip"
+            dest: "{{ sysinternals_dir }}"
+
+        - name: Add Sysinternals directory to system PATH
+          ansible.windows.win_path:
+            elements:
+              - "{{ sysinternals_dir }}"
+            scope: machine
+            state: present
+
+        - name: Download Malwarebytes offline installer
+          ansible.windows.win_get_url:
+            url: "{{ malwarebytes_url }}"
+            dest: "{{ download_dir }}\\MBSetup.exe"
+            force: false
+
+        - name: Mark Windows tooling deployment completed
+          ansible.builtin.set_fact:
+            partridge_host_ok: true
+
+      rescue:
+        - name: Handle Windows tooling timeout or failure gracefully
+          ansible.builtin.debug:
+            msg: "[!] Skipping {{ inventory_hostname }} after timeout or failure in Partridge."
+
+
+- name: "Phase 3A: Windows Tooling Status Alert"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Evaluate completed vs skipped Windows hosts
+      ansible.builtin.set_fact:
+        skipped_partridge: >-
+          {{
+            hostvars | dict2items
+            | selectattr('value.partridge_targeted', 'defined')
+            | rejectattr('value.partridge_host_ok', 'defined')
+            | map(attribute='key') | list
+          }}
+
+    - name: ALERT - Report Skipped or Timed-Out Windows Hosts
+      ansible.builtin.debug:
+        msg: |
+          =====================================================================
+          [!] CRITICAL OPERATOR ALERT: THE FOLLOWING WINDOWS HOST(S) TIMED OUT OR FAILED IN PARTRIDGE:
+          {% for h in skipped_partridge %}
+            • {{ h }} (IP: {{ hostvars[h].ansible_host | default('unknown') }})
+          {% endfor %}
+          These hosts were skipped so deployment could continue cleanly.
+          Retry them once resolved:
+              ansible-playbook playbooks/partridge.yml --limit "{{ skipped_partridge | join(',') }}"
+          =====================================================================
+      when: (skipped_partridge | length) > 0
