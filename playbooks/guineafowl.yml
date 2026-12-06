@@ -138,16 +138,24 @@
       when: manager_status.rc != 0
 
     - name: Extract and save Wazuh Dashboard credentials to ~/BirdHunt/wazuh_credentials.txt
+      # Runs whenever the file is missing - also after an earlier or interrupted install, or in a
+      # fresh clone - as long as the installer's bundle is still in /tmp
       ansible.builtin.shell: |
-        tar -axf /tmp/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt -O > "{{ playbook_dir }}/../wazuh_credentials.txt"
-        chmod 600 "{{ playbook_dir }}/../wazuh_credentials.txt"
+        CRED="{{ playbook_dir }}/../wazuh_credentials.txt"
+        TAR=/tmp/wazuh-install-files.tar
+        [ -s "$CRED" ] && exit 0
+        if [ ! -f "$TAR" ]; then echo "no install bundle at $TAR"; exit 0; fi
+        umask 077
+        tar -axf "$TAR" wazuh-install-files/wazuh-passwords.txt -O > "$CRED"
+        chmod 600 "$CRED"
         # Hand the file to the operator so the next (non-root) task can sync it into nest.yaml
-        chown "{{ ansible_facts['user_id'] }}" "{{ playbook_dir }}/../wazuh_credentials.txt"
+        chown "{{ ansible_facts['user_id'] }}" "$CRED"
+        echo extracted
       become: true
-      when:
-        - manager_status.rc != 0
-        - wazuh_install_out is changed
+      register: wazuh_cred_extract
+      changed_when: "'extracted' in (wazuh_cred_extract.stdout | default(''))"
       failed_when: false
+      ignore_errors: true
 
     - name: Sync Wazuh Dashboard admin password to nest.yaml if present
       ansible.builtin.shell: |
@@ -159,7 +167,10 @@
         cred_path = os.path.abspath(os.path.join("{{ playbook_dir }}", "..", "wazuh_credentials.txt"))
         with open(cred_path) as f:
             txt = f.read()
-        m = re.search(r"User:\s*admin\s*\n\s*Password:\s*(\S+)", txt)
+        # wazuh-passwords.txt: "indexer_username: 'admin'" followed by "indexer_password: '<pw>'"
+        m = re.search(r"indexer_username:\s*[\x27\x22]?admin[\x27\x22]?\s*\n\s*indexer_password:\s*[\x27\x22]?([^\x27\x22\s]+)", txt)
+        if not m:
+            m = re.search(r"User:\s*admin\s*\n\s*Password:\s*(\S+)", txt)
         if not m:
             m = re.search(r"wazuh_admin[^\n]*:\s*(\S+)", txt)
         if m:

@@ -137,6 +137,37 @@ def detect_classic_sudo():
     return ""
 
 
+def sudo_accepts(password, sudo_exe=""):
+    """True/False: did sudo accept this password for the current account? None: couldn't check."""
+    exe = sudo_exe or shutil.which("sudo")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-S", "-k", "-p", "", "true"], input=password + "\n",
+                           capture_output=True, text=True, timeout=20)
+    except Exception:
+        return None
+    return r.returncode == 0
+
+
+def prompt_jumpbox_sudo(sudo_exe=""):
+    """Ask for the jumpbox sudo password and check it now: a typo would otherwise only show up
+    mid-playbook (snipe falls back to an unprivileged scan, guineafowl asks again)."""
+    for _ in range(3):
+        pw = prompt_secret("Jumpbox local sudo password (optional - used by snipe and guineafowl on the jumpbox)")
+        if not pw:
+            return ""
+        ok = sudo_accepts(pw, sudo_exe)
+        if ok is None:
+            return pw
+        if ok:
+            print_ui("    [✓] sudo accepted it.")
+            return pw
+        print_ui("    [-] sudo rejected that password (or this account can't use sudo). Try again, or press Enter to skip.")
+    print_ui("    [!] Skipped. snipe will map the jumpbox without process names, and guineafowl will ask for it.")
+    return ""
+
+
 def write_private(path, text):
     """Write text to path atomically, readable only by the current user (the inventory holds passwords)."""
     path = Path(path)
@@ -256,9 +287,7 @@ def main():
     win_port = prompt_int("Default Windows WinRM port", default=5985)
 
     print_ui("")
-    jumpbox_sudo_pass = prompt_secret(
-        "Jumpbox local sudo password (optional - used by snipe and guineafowl on the jumpbox)", default=""
-    )
+    jumpbox_sudo_pass = prompt_jumpbox_sudo(detect_classic_sudo())
     print_ui("")
     seed_val = prompt_seed(load_existing_seed(nest_path))
 
