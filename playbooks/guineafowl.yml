@@ -120,6 +120,14 @@
         - manager_status.rc != 0
         - not (staged_wazuh_installer.stat.exists | default(false))
 
+    - name: Note - the Wazuh install runs for a long time without output
+      ansible.builtin.debug:
+        msg: >-
+          Installing the Wazuh manager, indexer and dashboard. This usually takes 10-20 minutes and
+          shows nothing here until it finishes (it needs 2+ CPU cores and ~4 GB RAM).
+          Follow it from another terminal: sudo tail -f /var/log/wazuh-install.log
+      when: manager_status.rc != 0
+
     - name: Run Wazuh All-in-One Installer (Manager, Indexer, Dashboard)
       ansible.builtin.command: bash /tmp/wazuh-install.sh -a -i
       args:

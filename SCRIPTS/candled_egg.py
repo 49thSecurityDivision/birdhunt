@@ -156,7 +156,16 @@ def ask_seed():
 
 def save_inventory(inv_path, raw_config, global_policy):
     """Write the inventory atomically and readable only by the operator (it holds every password)."""
-    raw_config["global_policy"] = global_policy
+    if isinstance(raw_config.get("all"), dict):
+        # Top-level keys of an Ansible YAML inventory are groups ("Skipping key ... in group
+        # (global_policy)" warnings), so keep the policy as a variable under all.vars instead
+        raw_config.pop("global_policy", None)
+        all_group = raw_config["all"]
+        if not isinstance(all_group.get("vars"), dict):
+            all_group["vars"] = {}
+        all_group["vars"]["birdhunt_global_policy"] = global_policy
+    else:
+        raw_config["global_policy"] = global_policy
     path = Path(inv_path)
     tmp_path = Path(str(inv_path) + ".tmp")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -355,6 +364,35 @@ def gen_place_sudo_password(password):
     return place_sudo_password
 
 
+def sh_c(script):
+    """Wrap a shell snippet as ONE safely quoted `sh -c` argument.
+
+    Never hand-write sh -c '...' around values that shlex.quote() already wrapped in single
+    quotes: the quotes cancel out, the outer shell expands the $ fields of a SHA-512 hash,
+    and usermod stores a corrupted hash that locks the account out.
+    """
+    return "sh -c " + shlex.quote(script)
+
+
+def build_rotate_cmd(username, new_hash, new_pw):
+    """Command that sets a password: usermod -p <hash>, else chpasswd, else pw (BSD)."""
+    q_user, q_hash, q_pw = shlex.quote(username), shlex.quote(new_hash), shlex.quote(new_pw)
+    return sh_c(
+        f"if command -v usermod >/dev/null 2>&1; then usermod -p {q_hash} {q_user}; "
+        f"elif command -v chpasswd >/dev/null 2>&1; then printf '%s:%s\\n' {q_user} {q_pw} | chpasswd; "
+        f"elif command -v pw >/dev/null 2>&1; then printf '%s\\n' {q_pw} | pw usermod {q_user} -h 0; "
+        f"else exit 127; fi"
+    )
+
+
+def load_global_policy(raw_config):
+    """Per-user audit choices (A / N). Stored under all.vars so Ansible doesn't read them as a group."""
+    all_group = raw_config.get("all") if isinstance(raw_config.get("all"), dict) else {}
+    policy = dict(raw_config.get("global_policy") or {})          # older files kept it at the top level
+    policy.update((all_group.get("vars") or {}).get("birdhunt_global_policy") or {})
+    return policy
+
+
 def run_privileged_command(client, command, login_user, password, timeout=15):
     """Run command as root directly or via sudo when logged in as a non-root user."""
     if login_user == "root":
@@ -389,7 +427,7 @@ def main():
     SEED = resolve_seed(raw_config)
     if SEED in PUBLISHED_EXAMPLE_SEEDS:
         tty_print("[!] WARNING: the rotation seed is the example from the public README - anyone can derive these passwords.")
-    global_policy = raw_config.get("global_policy", {})
+    global_policy = load_global_policy(raw_config)
     timed_out_hosts = []
 
     # Respect --limit when invoked from Ansible
@@ -625,7 +663,7 @@ def main():
             elif policy == "never":
                 blacklist_never_rotate.append(username)
                 whitelist_keep.append(username)
-                tty_print(f"    -> Added '{username}' to never-rotate blacklist / whitelist.")
+                tty_print(f"    -> '{username}' will never be rotated (added to this host's whitelist).")
 
             elif policy == "delete":
                 users_to_delete.append(username)
@@ -652,7 +690,7 @@ def main():
             for u, new_u in uid_reassignments:
                 rc_u, _, err_u = run_privileged_command(
                     ssh,
-                    f"sh -c 'if command -v usermod >/dev/null 2>&1; then usermod -u {int(new_u)} {shlex.quote(u)}; elif command -v pw >/dev/null 2>&1; then pw usermod {shlex.quote(u)} -u {int(new_u)}; fi'",
+                    sh_c(f"if command -v usermod >/dev/null 2>&1; then usermod -u {int(new_u)} {shlex.quote(u)}; elif command -v pw >/dev/null 2>&1; then pw usermod {shlex.quote(u)} -u {int(new_u)}; fi"),
                     login_user,
                     login_pwd,
                     timeout=10,
@@ -665,7 +703,7 @@ def main():
             for u, new_g in gid_reassignments:
                 rc_g, _, err_g = run_privileged_command(
                     ssh,
-                    f"sh -c 'if command -v usermod >/dev/null 2>&1; then usermod -g {int(new_g)} {shlex.quote(u)}; elif command -v pw >/dev/null 2>&1; then pw usermod {shlex.quote(u)} -g {int(new_g)}; fi'",
+                    sh_c(f"if command -v usermod >/dev/null 2>&1; then usermod -g {int(new_g)} {shlex.quote(u)}; elif command -v pw >/dev/null 2>&1; then pw usermod {shlex.quote(u)} -g {int(new_g)}; fi"),
                     login_user,
                     login_pwd,
                     timeout=10,
@@ -679,19 +717,7 @@ def main():
             verified_rotations = {}
             failed_rotations = []
             for u, new_pw in password_rotations.items():
-                new_hash = rotated_hashes[u]
-                q_user = shlex.quote(u)
-                q_hash = shlex.quote(new_hash)
-                q_pw = shlex.quote(new_pw)
-                rotate_cmd = (
-                    f"sh -c 'if command -v usermod >/dev/null 2>&1; then "
-                    f"usermod -p {q_hash} {q_user}; "
-                    f"elif command -v chpasswd >/dev/null 2>&1; then "
-                    f"printf \"%s:%s\\n\" {q_user} {q_pw} | chpasswd; "
-                    f"elif command -v pw >/dev/null 2>&1; then "
-                    f"printf \"%s\\n\" {q_pw} | pw usermod {q_user} -h 0; "
-                    f"else exit 127; fi'"
-                )
+                rotate_cmd = build_rotate_cmd(u, rotated_hashes[u], new_pw)
                 try:
                     rc_r, _, err_r = run_privileged_command(ssh, rotate_cmd, login_user, login_pwd, timeout=10)
                     if rc_r == 0:
@@ -714,7 +740,7 @@ def main():
                 q_user = shlex.quote(u)
                 rc_d, _, err_d = run_privileged_command(
                     ssh,
-                    f"sh -c 'if command -v userdel >/dev/null 2>&1; then userdel -r {q_user}; elif command -v pw >/dev/null 2>&1; then pw userdel {q_user} -r; fi'",
+                    sh_c(f"if command -v userdel >/dev/null 2>&1; then userdel -r {q_user}; elif command -v pw >/dev/null 2>&1; then pw userdel {q_user} -r; fi"),
                     login_user,
                     login_pwd,
                     timeout=10,
