@@ -92,7 +92,9 @@
                   rc-service dnsmasq start
               fi
 
-              if ! sha256sum -c /root/dns_hashes.txt --quiet 2>/dev/null; then
+              # BusyBox sha256sum has no --quiet; with it the check always "failed" and
+              # dnsmasq was restored and restarted every minute
+              if ! sha256sum -c /root/dns_hashes.txt >/dev/null 2>&1; then
                   logger "SECURITY ALERT: DNS/Network config tampering detected on balrog! Restoring clean configs..."
                   cp /root/dnsmasq.conf.good /etc/dnsmasq.conf
                   cp /root/hosts.good /etc/hosts
@@ -108,7 +110,9 @@
               #!/bin/sh
               LEASE_FILE="/var/lib/misc/dnsmasq.leases"
               BASELINE="/root/dhcp_leases.baseline"
-              CURRENT="/tmp/dhcp_leases.current"
+              # Root-only location: root's cron writes this file every minute, and a fixed /tmp
+              # path could be pre-planted as a symlink to overwrite any file
+              CURRENT="/root/dhcp_leases.current"
 
               if [ -f "$LEASE_FILE" ]; then
                   awk '{print $2, $3, $4}' "$LEASE_FILE" | sort > "$CURRENT"

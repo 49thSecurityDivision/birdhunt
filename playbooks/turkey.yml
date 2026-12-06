@@ -8,7 +8,8 @@
 #     machine accounts, SPNs, and whitelist), exports CSV, and syncs nest.yaml.
 #   - Member Servers / Workstations: Disables Guest, rotates enabled local
 #     users + Administrator, and syncs nest.yaml.
-#   - Enforces preflight reachability, 60s task timeout, auto-skip, and alerts.
+#   - Enforces preflight reachability, 60s task timeout (10 min for the AD
+#     rotation), auto-skip, and alerts.
 # =============================================================================
 
 - name: Deterministic Windows Password Rotation
@@ -28,7 +29,9 @@
         that:
           - seed_val is defined
           - seed_val | length > 0
-        fail_msg: "seed_val is missing from inventory or runtime flags."
+          # The example seed is published in the BirdHunt repo: anyone could derive these passwords
+          - seed_val != 'CCDC2026SecureSeed!'
+        fail_msg: "seed_val is missing from inventory or runtime flags, or is the public example seed. Pass your team's seed: -e seed_val=..."
 
     - name: Preflight WinRM reachability check
       ansible.windows.win_ping:
@@ -79,8 +82,9 @@
                   $ErrorActionPreference = 'Stop'
                   Import-Module ActiveDirectory
 
-                  $seed = "{{ seed_val }}"
-                  $suffix = "{{ complexity_suffix }}"
+                  # Single-quoted so PowerShell takes the seed literally ($, `, " can't change or break it)
+                  $seed = '{{ seed_val | replace("'", "''") }}'
+                  $suffix = '{{ complexity_suffix | replace("'", "''") }}'
                   $domainObj = Get-ADDomain
                   $domainName = $domainObj.NetBIOSName
 
@@ -142,6 +146,9 @@
                     TotalRotated = $rotated.Count
                     TotalSkipped = $skipped.Count
                   } | ConvertTo-Json -Depth 4
+              # Hundreds of AD users can take longer than the 60s default; a timeout mid-loop
+              # would lose the report of which passwords were already changed
+              timeout: 600
               register: ad_rotation_raw
               no_log: true
 

@@ -18,10 +18,22 @@ import subprocess
 import yaml
 from pathlib import Path
 
+# Example seed printed in the public README; never derive real passwords from it.
+PUBLISHED_EXAMPLE_SEEDS = {"CCDC2026SecureSeed!"}
+
 
 # =============================================================================
 # TERMINAL I/O HELPERS
 # =============================================================================
+def has_terminal():
+    """True only when a real operator terminal is available (not a pipe or /dev/null)."""
+    try:
+        with open("/dev/tty", "r"):
+            return True
+    except OSError:
+        return sys.stdin.isatty()
+
+
 def get_tty_handles():
     if os.path.exists("/dev/tty"):
         try:
@@ -48,16 +60,101 @@ def prompt(text, default=""):
         return default
 
 
-def prompt_secret(text, default=""):
-    """Prompt for password; masks or takes default."""
+def prompt_secret(text, default="", default_label="Enter = use default"):
+    """Prompt for a secret without echoing it, and never print the default in clear text."""
     import getpass
-    fin, fout = get_tty_handles()
-    prompt_str = f"{text} [{default}]: " if default else f"{text}: "
+    _, fout = get_tty_handles()
+    prompt_str = f"{text} [{default_label}]: " if default else f"{text}: "
     try:
         val = getpass.getpass(prompt_str, stream=fout)
-        return val.strip() if val.strip() else default
+    except EOFError:
+        return default
     except Exception:
-        return prompt(text, default)
+        # Input can't be hidden here; still never show the default
+        val = prompt(f"{text} (input will be VISIBLE{', ' + default_label if default else ''})")
+    val = val.strip()
+    return val if val else default
+
+
+def prompt_int(text, default, low=1, high=65535):
+    """Prompt until the operator enters a whole number in range (a typo shouldn't crash the wizard)."""
+    while True:
+        raw = prompt(text, default=str(default))
+        try:
+            val = int(raw)
+        except ValueError:
+            val = None
+        if val is not None and low <= val <= high:
+            return val
+        print_ui(f"[-] Please enter a number from {low} to {high}.")
+
+
+def load_existing_seed(nest_path):
+    """seed_val already stored in nest.yaml, or '' if there is none."""
+    try:
+        with open(nest_path) as f:
+            data = yaml.safe_load(f) or {}
+        children = (data.get("all") or {}).get("children") or {}
+        for group in ("linux", "windows"):
+            val = str(((children.get(group) or {}).get("vars") or {}).get("seed_val") or "").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return ""
+
+
+def prompt_seed(existing=""):
+    """Ask for the rotation seed: the one secret behind every auto-generated password."""
+    print_ui("Every auto-generated password is derived from this seed. Treat it like a password;")
+    print_ui("share it only with your team.")
+    keep = existing if existing and existing not in PUBLISHED_EXAMPLE_SEEDS else ""
+    while True:
+        val = prompt_secret("Competition password rotation seed", default=keep,
+                            default_label="Enter = keep the current seed")
+        if not val:
+            print_ui("[-] A seed is required.")
+            continue
+        if val in PUBLISHED_EXAMPLE_SEEDS:
+            print_ui("[!] That is the example seed from the public README - anyone could derive your passwords.")
+            if prompt("Use it anyway? [y/N]", default="n").lower() not in ("y", "yes"):
+                continue
+            return val
+        if val != keep and prompt_secret("Re-enter the seed to confirm") != val:
+            print_ui("[-] The two entries did not match. Try again.")
+            continue
+        return val
+
+
+def detect_classic_sudo():
+    """Ubuntu 25.10+ ships sudo-rs, whose password prompt Ansible can't answer; use classic sudo (sudo.ws)."""
+    try:
+        out = subprocess.run(["sudo", "--version"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return ""
+    if "sudo-rs" in out.lower() and os.access("/usr/bin/sudo.ws", os.X_OK):
+        return "/usr/bin/sudo.ws"
+    return ""
+
+
+def write_private(path, text):
+    """Write text to path atomically, readable only by the current user (the inventory holds passwords)."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        # Run as root (e.g. via sudo)? Keep the previous owner (or the folder's), so the
+        # operator who runs ansible-playbook can still read the inventory.
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            ref = path if path.exists() else path.parent
+            st = os.stat(ref)
+            os.fchown(fd, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
 
 
 def print_ui(*args, **kwargs):
@@ -126,6 +223,10 @@ def build_host_entry(ip, port, user, password, whitelist, domain=""):
 # MAIN INVENTORY WIZARD
 # =============================================================================
 def main():
+    if not has_terminal():
+        sys.stderr.write("[-] lay_egg needs an interactive terminal. Run ./lay_egg.sh directly in your shell.\n")
+        sys.exit(3)
+
     repo_root = find_repo_root()
     nest_path = repo_root / "nest.yaml"
 
@@ -144,7 +245,7 @@ def main():
 
     linux_user = prompt("Default Linux username", default="root")
     linux_pass = prompt_secret("Default Linux password", default="")
-    linux_port = int(prompt("Default Linux SSH port", default="22"))
+    linux_port = prompt_int("Default Linux SSH port", default=22)
 
     print_ui("")
     win_domain = normalize_domain(
@@ -152,13 +253,14 @@ def main():
     )
     win_user = prompt("Default Windows username", default="administrator")
     win_pass = prompt_secret("Default Windows password", default="")
-    win_port = int(prompt("Default Windows WinRM port", default="5985"))
+    win_port = prompt_int("Default Windows WinRM port", default=5985)
 
     print_ui("")
     jumpbox_sudo_pass = prompt_secret(
-        "Jumpbox local sudo password (optional - needed for Wazuh on localhost)", default=""
+        "Jumpbox local sudo password (optional - used by snipe and guineafowl on the jumpbox)", default=""
     )
-    seed_val = prompt("Competition Password Rotation Seed", default="CCDC2026SecureSeed!")
+    print_ui("")
+    seed_val = prompt_seed(load_existing_seed(nest_path))
 
     # --- STEP 2: HOST ENTRY MODE ---
     print_ui("")
@@ -238,7 +340,7 @@ def main():
             is_win = os_type.lower().startswith("w")
 
             if is_win:
-                h_port = int(prompt(f"WinRM port for {hname}", default=str(win_port)))
+                h_port = prompt_int(f"WinRM port for {hname}", default=win_port)
                 dom_default = win_domain if win_domain else "none"
                 h_domain = normalize_domain(
                     prompt(f"Domain for {hname} (e.g. CORP or corp.local, or 'none' for local)", default=dom_default)
@@ -255,7 +357,7 @@ def main():
                 dom_label = h_domain if h_domain else "local"
                 print_ui(f"[✓] Added Windows host '{hname}' ({ip}:{h_port}) | Domain: {dom_label} | User: {eff_user}")
             else:
-                h_port = int(prompt(f"SSH port for {hname}", default=str(linux_port)))
+                h_port = prompt_int(f"SSH port for {hname}", default=linux_port)
                 h_user = prompt(f"Username for {hname}", default=linux_user)
                 h_pwd = prompt_secret(f"Password for {hname}", default=linux_pass)
                 wl_input = prompt(f"Whitelisted / scored accounts for {hname} (comma-separated)", default=f"{h_user}, serveradmin")
@@ -280,13 +382,17 @@ def main():
     for hn, info in windows_hosts.items():
         dom_label = info.get("domain") or "local"
         print_ui(f"  • {hn:16} | IP: {info['ansible_host']}:{info['ansible_port']:<5} | Domain: {dom_label:12} | User: {info.get('ansible_user', win_user)} | Whitelist: {info['whitelist']}")
-    print_ui(f"Seed: {seed_val}")
+    print_ui("Seed: (hidden)")
     print_ui("=======================================================================")
 
     save_confirm = prompt("Write this configuration to nest.yaml? [Y/n]", default="y")
     if save_confirm.lower() not in ("y", "yes", ""):
         print_ui("[-] Aborted. nest.yaml was not modified.")
         sys.exit(0)
+
+    jumpbox_become_exe = detect_classic_sudo()
+    if jumpbox_become_exe:
+        print_ui(f"[*] This jumpbox uses sudo-rs; Ansible will use {jumpbox_become_exe} for local become.")
 
     # Build final nest.yaml dictionary
     win_vars = {
@@ -329,6 +435,11 @@ def main():
                                 if jumpbox_sudo_pass
                                 else {}
                             ),
+                            **(
+                                {"ansible_become_exe": jumpbox_become_exe}
+                                if jumpbox_become_exe
+                                else {}
+                            ),
                         }
                     }
                 },
@@ -336,14 +447,16 @@ def main():
         }
     }
 
-    # Backup old nest.yaml if it exists and has content
+    # Backup old nest.yaml if it exists and has content (both files hold passwords: owner-only)
     if nest_path.exists() and nest_path.stat().st_size > 50:
         backup_path = nest_path.with_suffix(".yaml.bak")
-        shutil.copyfile(nest_path, backup_path)
-        print_ui(f"[+] Saved previous inventory backup to {backup_path}")
+        try:
+            write_private(backup_path, nest_path.read_text())
+            print_ui(f"[+] Saved previous inventory backup to {backup_path}")
+        except OSError as e:
+            print_ui(f"[!] Could not back up the previous inventory ({e}); continuing.")
 
-    with open(nest_path, "w") as f:
-        yaml.dump(nest_data, f, sort_keys=False, default_flow_style=False)
+    write_private(nest_path, yaml.dump(nest_data, sort_keys=False, default_flow_style=False))
 
     print_ui(f"[✓] Successfully generated and saved {nest_path}!")
 

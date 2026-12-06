@@ -18,7 +18,7 @@ all:
         ansible_connection: winrm
         ansible_winrm_server_cert_validation: ignore
         ansible_winrm_transport: ntlm
-        seed_val: CCDC2026SecureSeed!
+        seed_val: ""   # your team's secret seed - set by ./lay_egg.sh or -e seed_val=...
 
     linux:
       hosts: {}
@@ -29,7 +29,7 @@ all:
         ansible_become: true
         ansible_become_method: sudo
         ansible_become_password: "{{ ansible_password }}"
-        seed_val: CCDC2026SecureSeed!
+        seed_val: ""   # your team's secret seed - set by ./lay_egg.sh or -e seed_val=...
 
     jumpbox:
       hosts:

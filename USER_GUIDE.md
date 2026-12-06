@@ -71,6 +71,9 @@ When `./hatch_egg.sh` finishes, it will detect that `nest.yaml` is empty and pro
 ```
 Press **`Y`** (or Enter) to launch the Inventory Wizard immediately.
 
+* `hatch_egg.sh` prints `HATCH COMPLETE` only if every check passed. Otherwise it ends with a list of what is still missing (Python modules, collections, a usable `sudo`). Fix those before moving on.
+* When started with `sudo`, it launches the wizard as **you**, not root, so `nest.yaml` stays yours.
+
 ---
 
 ### Minute 0:03 – 0:05 | Populate the "Nest" (`./lay_egg.sh`)
@@ -80,7 +83,7 @@ Press **`Y`** (or Enter) to launch the Inventory Wizard immediately.
    - Default Linux username (`root`), password, SSH port (`22`).
    - **Default Windows domain** (e.g., `STAR-BARS` or `corp.local` — or leave blank for workgroup/local).
    - Default Windows username (`administrator`), password, WinRM port (`5985`).
-   - Competition password rotation `seed_val`.
+   - Competition password rotation `seed_val` (typed hidden and entered twice; the wizard warns if you use the published example seed). `nest.yaml` holds every password, so it is saved readable only by you (mode 600).
 2. **Add Hosts** (Interactive Step-by-Step OR Batch Paste):
    - **Interactive Mode (1)**: Prompts for Hostname, IP, OS (`l`/`w`), Port, **Windows Domain** (`none` for standalone/local, or NetBIOS/FQDN like `STAR-BARS`), Username, Password, and Whitelist (scored/protected accounts like `serveradmin`, `scoreuser`).
    - **Batch Paste Mode (2)**: Paste lines formatted as `hostname, ip, os, [password], [whitelist], [domain]`.
@@ -133,15 +136,21 @@ SEED="YourTeamSecretSeed!"
 *(Tip: If you have a FreeBSD/pfSense router like `routooine` in the `linux` group, skip it or audit it separately with `--limit 'linux,!routooine'`)*
 
 ```bash
-# Default Interactive Egg Candler mode (Method 2):
-ansible-playbook playbooks/quail.yml -e "seed_val=${SEED}"
+# 1. Interactive Egg Candler audit (Method 2) - run it directly, it needs your terminal:
+./egg_candler.sh
+# 2. Verification, safety backups & lockdown (the candler step is already done):
+ansible-playbook playbooks/quail.yml -e "seed_val=${SEED} candler=false"
 ```
-* **Play 1 (Egg Candler Interactive Audit):**
+> **Why two commands?** ansible-core 2.19+ runs playbook tasks without access to your terminal, so the candler can't prompt from inside `quail.yml`. If you run `quail.yml` without `candler=false`, it notices, changes nothing, and ends with a **CRITICAL OPERATOR ALERT** saying Linux passwords were **not** rotated.
+
+* **Egg Candler (Interactive Audit):**
+  * Uses `seed_val` from `nest.yaml` (set by `lay_egg.sh`), or `SEED_VAL` if you export it, and asks if neither is set.
   * Connects over SSH to each Linux box and flags rogue UID 0 / GID 0 accounts and unshadowed passwords.
   * Prompts for every active account:
     `[r=rotate, A=always rotate, h=always for host, i=ignore, N=never rotate (blacklist), X=never rotate for host, d=delete]`
   * Pressing **Enter** at the password prompt auto-generates `SHA256(user + host + SEED)[:20] + "B@LL5"`.
   * Rotates passwords safely via `usermod -p` / `chpasswd` / `pw` (preserving SELinux context) and updates `nest.yaml` **only** when verified (`rc == 0`).
+  * Saves `nest.yaml` after every host, so stopping early (Ctrl-C) keeps the passwords already changed.
 * **Play 2 (Verification & Safety Backups):**
   * Backs up `/etc/passwd` & `/etc/shadow` to `/root/birdhunt_backups/`, locks remaining rogue UID 0 accounts, and purges `blacklist` users.
 * *(Optional Automated Non-Interactive Batch Mode)*:
@@ -175,7 +184,7 @@ ansible-playbook playbooks/pheasant.yml
 ```bash
 ansible-playbook playbooks/partridge.yml
 ```
-* Extracts Sysinternals Suite to `C:\Tools\Sysinternals` (added to `PATH`) and stages `C:\Temp\Installers\MBSetup.exe`.
+* Pushes `SysinternalsSuite.zip` and `MBSetup.exe` from `playbooks/files/` (targets need no internet; it downloads on the target only if a file isn't staged), extracts Sysinternals to `C:\Tools\Sysinternals` (added to `PATH`), and stages `C:\Temp\Installers\MBSetup.exe`. Large copies over WinRM can take several minutes per host.
 
 ---
 
@@ -186,6 +195,7 @@ ansible-playbook playbooks/guineafowl.yml
 ansible-playbook -K playbooks/guineafowl.yml
 ```
 * Deploys Wazuh Manager/Indexer/Dashboard on the Jumpbox (credentials saved to `wazuh_credentials.txt` and synced to `nest.yaml` under `jumpbox`), offline `.deb`/`.rpm`/`.msi` agents, and Sysmon64 with SwiftOnSecurity baseline config. If `ansible_become_password` is omitted from `localhost` in `nest.yaml` and `-K` is not passed, it prompts once interactively for the Jumpbox `sudo` password instead of failing.
+* **Ubuntu 25.10+ / 26.04 jumpbox:** `sudo` there is `sudo-rs`, whose password prompt Ansible can't answer (become just times out). `guineafowl.yml` and `snipe.yml` switch the jumpbox to the classic `/usr/bin/sudo.ws` automatically, and `lay_egg.sh` records `ansible_become_exe: /usr/bin/sudo.ws` for `localhost` in `nest.yaml`.
 
 ---
 
@@ -193,7 +203,7 @@ ansible-playbook -K playbooks/guineafowl.yml
 
 Every playbook (`snipe`, `quail`, `turkey`, `partridge`, `pheasant`, `guineafowl`, `balrog_observability`, `ssh_keygen`) enforces:
 1. **15s Preflight Check:** Unreachable hosts exit cleanly at the start without stalling other machines.
-2. **60s Per-Task Timeout (`task_timeout = 60` in `ansible.cfg`):** Any remote task hanging over 60 seconds is automatically terminated and rescued (`block`/`rescue`) so the fleet keeps moving. *(Only interactive Egg Candler prompting and local Wazuh Manager installation run with `timeout: 0`.)*
+2. **60s Per-Task Timeout (`task_timeout = 60` in `ansible.cfg`):** Any remote task hanging over 60 seconds is automatically terminated and rescued (`block`/`rescue`) so the fleet keeps moving. *(Exceptions: the Egg Candler and the local Wazuh Manager install run with `timeout: 0`; the Active Directory rotation gets 10 minutes and Partridge's installer transfers 15 minutes.)*
 3. **End-of-Run Alert Banner:** Any timed-out or unreachable host is reported at the end with the exact `--limit` retry command.
 
 ---
@@ -203,13 +213,17 @@ Every playbook (`snipe`, `quail`, `turkey`, `partridge`, `pheasant`, `guineafowl
 Once `nest.yaml` is populated via `./lay_egg.sh` and verified via ping/`win_ping`, you can execute **Phases 1 through 4 in a single run** (which automatically carries rotated in-memory Windows credentials through Phases 3 and 4):
 
 ```bash
-ansible-playbook playbooks/birdshot.yml -e "seed_val=${SEED}"
+./egg_candler.sh                     # interactive Linux audit first (needs your terminal)
+ansible-playbook playbooks/birdshot.yml -e "seed_val=${SEED} candler=false"
+
+# Or fully unattended (Linux passwords batch-rotated from the seed, no prompts):
+ansible-playbook playbooks/birdshot.yml -e "seed_val=${SEED} interactive=false"
 ```
 
 Or run specific tagged phases:
 ```bash
 ansible-playbook playbooks/birdshot.yml --tags map
-ansible-playbook playbooks/birdshot.yml --tags passwords -e "seed_val=${SEED}"
+ansible-playbook playbooks/birdshot.yml --tags passwords -e "seed_val=${SEED} candler=false"
 ansible-playbook playbooks/birdshot.yml --tags tools
 ansible-playbook playbooks/birdshot.yml --tags wazuh
 ```
@@ -252,6 +266,19 @@ Restart-Service WinRM
 ### 4. Re-Running Only Skipped / Timed-Out Hosts
 Every phase alerts you at the end if any hosts timed out or failed, printing the exact `--limit` command to re-run just those hosts once fixed:
 ```bash
-ansible-playbook playbooks/quail.yml --limit "host1,host2"
+ansible-playbook playbooks/quail.yml -e "seed_val=${SEED} candler=false" --limit "host1,host2"
 ansible-playbook playbooks/turkey.yml -e "seed_val=${SEED}" --limit "win1"
 ```
+
+### 5. Jumpbox `sudo` Times Out in Ansible (Ubuntu 25.10+ / 26.04)
+Symptom: `Timed out waiting for become success or become password prompt` on `localhost`. Ubuntu now ships `sudo-rs`, and Ansible can't answer its password prompt. The playbooks switch to the classic `/usr/bin/sudo.ws` automatically; for ad-hoc commands add it yourself:
+```bash
+ansible localhost -b -K -e ansible_become_exe=/usr/bin/sudo.ws -m command -a whoami
+```
+Linux *targets* on Ubuntu 25.10+ need the same only if you log in as a non-root user: add `ansible_become_exe: /usr/bin/sudo.ws` to that host in `nest.yaml`.
+
+### 6. `externally-managed-environment` From pip
+Ubuntu 23.04+ / Debian 12+ block system-wide `pip install` (PEP 668). `hatch_egg.sh` installs the distro packages first (`python3-yaml`, `python3-paramiko`, `python3-passlib`, `python3-winrm`, `python3-requests-ntlm`) and uses pip only for modules that are still missing. The wheelhouse's `pyyaml` and `cffi` wheels are built for Python 3.10/3.11 only, so on newer jumpboxes those must come from the distro.
+
+### 7. `Failed to create temporary directory` on One Host
+Ansible keeps its temp files in `~/.ansible/tmp` on each target. If one host can't use its home directory, set a root-owned path for that host only in `nest.yaml` (e.g. `ansible_remote_tmp: /root/.ansible/tmp`). Don't point it at a shared `/tmp` path: anyone with a shell on the box could tamper with what Ansible runs as root.

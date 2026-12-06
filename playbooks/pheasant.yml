@@ -95,47 +95,9 @@
             - "{{ birdhunt_logs_dir }}"
 
         # =====================================================================
-        # STEP 2: INSTALL SYSTEM PACKAGES (Tolerates offline mirrors, 60s max)
-        # =====================================================================
-        - name: Install defensive tools on Debian/Ubuntu hosts
-          ansible.builtin.apt:
-            name: "{{ debian_tools }}"
-            state: present
-            update_cache: false
-          when: ansible_os_family == "Debian"
-          failed_when: false
-          register: deb_tool_result
-
-        - name: Install defensive tools on RHEL/CentOS/Rocky hosts
-          ansible.builtin.dnf:
-            name: "{{ redhat_tools }}"
-            state: present
-            disable_gpg_check: true
-          when: ansible_os_family == "RedHat"
-          failed_when: false
-          register: rhel_tool_result
-
-        - name: Install defensive tools on Alpine hosts
-          community.general.apk:
-            name: "{{ alpine_tools }}"
-            state: present
-          when: ansible_os_family == "Alpine"
-          failed_when: false
-          register: alpine_tool_result
-
-        # =====================================================================
-        # STEP 3: ENABLE SYSTEM AUDIT DAEMON (IF AVAILABLE)
-        # =====================================================================
-        - name: Ensure auditd service is enabled and running
-          ansible.builtin.service:
-            name: auditd
-            state: started
-            enabled: true
-          failed_when: false
-          when: ansible_os_family in ["Debian", "RedHat"]
-
-        # =====================================================================
-        # STEP 4: DEPLOY BIRDHUNT RAPID TRIAGE SCRIPT
+        # STEP 2: DEPLOY BIRDHUNT OFFLINE TOOLS & SCRIPTS FIRST
+        #   Runs before apt/dnf/apk so an air-gapped mirror timeout never skips
+        #   triage.sh, check_integrity.sh, or staged offline tools.
         # =====================================================================
         - name: Deploy rapid incident triage script
           ansible.builtin.copy:
@@ -192,9 +154,6 @@
               echo "[✓] Triage complete. Full report written to: $OUT"
               echo "========================================================"
 
-        # =====================================================================
-        # STEP 5: DEPLOY BINARY INTEGRITY AUDITOR SCRIPT
-        # =====================================================================
         - name: Deploy binary integrity verification script
           ansible.builtin.copy:
             dest: "{{ birdhunt_tools_dir }}/check_integrity.sh"
@@ -206,22 +165,25 @@
 
               set -u
               echo "[*] Checking system binary integrity against package manager databases..."
+              # Private temp file: a fixed /tmp path could be pre-planted as a symlink by an attacker
+              LOG="$(mktemp)"
+              trap 'rm -f "$LOG"' EXIT
 
               if command -v debsums >/dev/null 2>&1; then
                 echo "[+] Running debsums (reporting altered files)..."
-                debsums -c 2>&1 | tee /tmp/debsums_altered.log
-                if [ -s /tmp/debsums_altered.log ]; then
+                debsums -c 2>&1 | tee "$LOG"
+                if [ -s "$LOG" ]; then
                   echo "[-] WARNING: Altered files detected by debsums!"
-                  cat /tmp/debsums_altered.log
+                  cat "$LOG"
                 else
                   echo "[✓] All verified packages matched package checksums."
                 fi
               elif command -v rpm >/dev/null 2>&1; then
                 echo "[+] Running rpm -Va (filtering for binary modifications)..."
-                rpm -Va --nomtime --nosize 2>&1 | grep -E '^..5' | tee /tmp/rpm_altered.log || true
-                if [ -s /tmp/rpm_altered.log ]; then
+                rpm -Va --nomtime --nosize 2>&1 | grep -E '^..5' | tee "$LOG" || true
+                if [ -s "$LOG" ]; then
                   echo "[-] WARNING: Altered binary checksums detected by RPM!"
-                  cat /tmp/rpm_altered.log
+                  cat "$LOG"
                 else
                   echo "[✓] No altered binary checksums detected."
                 fi
@@ -229,9 +191,6 @@
                 echo "[-] Neither debsums nor rpm available on this host."
               fi
 
-        # =====================================================================
-        # STEP 6: CONFIGURE SYSTEM PATH TO INCLUDE BIRDHUNT TOOLS
-        # =====================================================================
         - name: Add BirdHunt tools directory to global system PATH
           ansible.builtin.copy:
             dest: /etc/profile.d/birdhunt.sh
@@ -244,11 +203,8 @@
                   *) export PATH="$PATH:{{ birdhunt_tools_dir }}" ;;
                 esac
               fi
-          when: ansible_os_family in ["Debian", "RedHat", "Alpine"]
+          when: ansible_facts['os_family'] in ["Debian", "RedHat", "Alpine"]
 
-        # =====================================================================
-        # STEP 7: OPTIONALLY COPY STAGED OFFLINE TOOLS FROM JUMPBOX
-        # =====================================================================
         - name: Check for staged offline Linux tools on jumpbox
           ansible.builtin.stat:
             path: "{{ files_dir }}/linux_tools"
@@ -264,6 +220,79 @@
           when: staged_linux_tools.stat.exists and staged_linux_tools.stat.isdir
           failed_when: false
 
+        # =====================================================================
+        # STEP 3: INSTALL SYSTEM PACKAGES (Tolerates offline mirrors, 30s max)
+        # =====================================================================
+        - name: Install defensive packages (isolated so offline timeouts keep offline scripts)
+          block:
+            - name: Refresh apt package lists (competition VMs often ship stale or empty ones)
+              ansible.builtin.apt:
+                update_cache: true
+                cache_valid_time: 3600
+              timeout: 30
+              when: ansible_facts['os_family'] == "Debian"
+              failed_when: false
+              changed_when: false
+
+            - name: Install defensive tools on Debian/Ubuntu hosts
+              ansible.builtin.apt:
+                name: "{{ debian_tools }}"
+                state: present
+                update_cache: false
+              timeout: 45
+              when: ansible_facts['os_family'] == "Debian"
+              ignore_errors: true
+              register: deb_tool_result
+
+            - name: Install defensive tools on RHEL/CentOS/Rocky hosts
+              ansible.builtin.dnf:
+                name: "{{ redhat_tools }}"
+                state: present
+                disable_gpg_check: true
+              timeout: 45
+              when: ansible_facts['os_family'] == "RedHat"
+              ignore_errors: true
+              register: rhel_tool_result
+
+            - name: Refresh apk package index
+              community.general.apk:
+                update_cache: true
+              timeout: 30
+              when: ansible_facts['os_family'] == "Alpine"
+              failed_when: false
+              changed_when: false
+
+            - name: Install defensive tools on Alpine hosts
+              community.general.apk:
+                name: "{{ alpine_tools }}"
+                state: present
+              timeout: 45
+              when: ansible_facts['os_family'] == "Alpine"
+              ignore_errors: true
+              register: alpine_tool_result
+
+            - name: Record whether the defensive packages failed to install
+              ansible.builtin.set_fact:
+                pheasant_pkg_failed: true
+              when: (deb_tool_result is failed) or (rhel_tool_result is failed) or (alpine_tool_result is failed)
+
+          rescue:
+            - name: Mark package installation timed out or failed on offline mirror
+              ansible.builtin.set_fact:
+                pheasant_pkg_failed: true
+
+        # =====================================================================
+        # STEP 4: ENABLE SYSTEM AUDIT DAEMON (IF AVAILABLE)
+        # =====================================================================
+        - name: Ensure auditd service is enabled and running
+          ansible.builtin.service:
+            name: auditd
+            state: started
+            enabled: true
+          # Shows as a failure (but keeps going) if auditd is missing or can't start, e.g. inside containers
+          ignore_errors: true
+          when: ansible_facts['os_family'] in ["Debian", "RedHat"]
+
         - name: Mark Linux tooling deployment completed
           ansible.builtin.set_fact:
             pheasant_host_ok: true
@@ -271,9 +300,10 @@
         - name: Report Linux tooling status
           ansible.builtin.debug:
             msg: >
-              Tools successfully deployed on {{ inventory_hostname }}.
+              Tools deployed on {{ inventory_hostname }}.
               Toolkit available at {{ birdhunt_tools_dir }}.
               Quick triage available: 'triage.sh' or 'check_integrity.sh'.
+              {% if pheasant_pkg_failed | default(false) %}WARNING: the system packages (auditd, tcpdump, debsums, ...) did NOT install on this host - see the failed task above.{% endif %}
 
       rescue:
         - name: Handle Linux tooling timeout or failure gracefully
@@ -309,3 +339,14 @@
               ansible-playbook playbooks/pheasant.yml --limit "{{ skipped_pheasant | join(',') }}"
           =====================================================================
       when: (skipped_pheasant | length) > 0
+
+    - name: ALERT - Defensive packages missing on some hosts
+      ansible.builtin.debug:
+        msg: |
+          [!] System package installation failed on: {{ pkg_failed_hosts | join(', ') }}
+              (auditd, tcpdump, debsums, ... are NOT installed there). Check each host's package
+              mirror or internet access, then re-run:
+              ansible-playbook playbooks/pheasant.yml --limit "{{ pkg_failed_hosts | join(',') }}"
+      vars:
+        pkg_failed_hosts: "{{ hostvars | dict2items | selectattr('value.pheasant_pkg_failed', 'defined') | map(attribute='key') | list }}"
+      when: pkg_failed_hosts | length > 0

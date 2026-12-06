@@ -35,6 +35,9 @@ from paramiko import SSHClient, AutoAddPolicy
 
 days_since_epoch = (datetime.now(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)).days
 SUDO_PASSWORD_PROMPT = b"SUDO_PASSWORD_PROMPT:"
+# Example seed printed in the public README; never derive real passwords from it.
+PUBLISHED_EXAMPLE_SEEDS = {"CCDC2026SecureSeed!"}
+SEED = ""
 
 
 # =============================================================================
@@ -52,18 +55,32 @@ def get_tty_handles():
     return sys.stdin, sys.stdout
 
 
+class InputClosed(Exception):
+    """The operator's terminal closed (Ctrl-D / EOF) in the middle of the audit."""
+
+
+def has_terminal():
+    """True only when a real operator terminal is available (not a pipe or /dev/null)."""
+    try:
+        with open("/dev/tty", "r"):
+            return True
+    except OSError:
+        return sys.stdin.isatty()
+
+
 def tty_prompt(prompt_text, default=""):
-    """Prompt the operator on their active terminal."""
+    """Prompt the operator on their active terminal. Empty answer -> default; EOF -> InputClosed."""
     fin, fout = get_tty_handles()
     fout.write(prompt_text)
     fout.flush()
     try:
         line = fin.readline()
-        if not line:
-            return default
-        return line.strip()
-    except Exception:
-        return default
+    except OSError:
+        raise InputClosed()
+    if line == "":
+        raise InputClosed()
+    line = line.strip()
+    return line if line else default
 
 
 def tty_print(*args, **kwargs):
@@ -90,7 +107,9 @@ def hash_shadow_password(password):
     try:
         salt = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
         import subprocess
-        res = subprocess.run(["openssl", "passwd", "-6", "-salt", salt, password], capture_output=True, text=True)
+        # Password goes in on stdin so it never shows up in the process list
+        res = subprocess.run(["openssl", "passwd", "-6", "-salt", salt, "-stdin"],
+                             input=password + "\n", capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip().startswith("$6$"):
             return res.stdout.strip()
     except Exception:
@@ -107,12 +126,63 @@ def hash_shadow_password(password):
     raise RuntimeError("Unable to generate SHA-512 crypt hash: passlib, openssl, and crypt were unavailable.")
 
 
+def resolve_seed(raw_config):
+    """Rotation seed: $SEED_VAL / $seed_val, else seed_val from nest.yaml group vars ('' if none)."""
+    for key in ("SEED_VAL", "seed_val"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    children = ((raw_config or {}).get("all") or {}).get("children") or {}
+    for group in ("linux", "windows"):
+        val = str(((children.get(group) or {}).get("vars") or {}).get("seed_val") or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def ask_seed():
+    """Ask the operator for the seed instead of silently falling back to a published default."""
+    import getpass
+    _, fout = get_tty_handles()
+    while True:
+        try:
+            val = getpass.getpass("Rotation seed (seed_val) for auto-generated passwords: ", stream=fout).strip()
+        except EOFError:
+            raise InputClosed()
+        if val:
+            return val
+        tty_print("    A seed is required to auto-generate passwords.")
+
+
+def save_inventory(inv_path, raw_config, global_policy):
+    """Write the inventory atomically and readable only by the operator (it holds every password)."""
+    raw_config["global_policy"] = global_policy
+    path = Path(inv_path)
+    tmp_path = Path(str(inv_path) + ".tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        # Run as root (e.g. via sudo)? Keep the previous owner (or the folder's), so the
+        # operator who runs ansible-playbook can still read the inventory.
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            ref = path if path.exists() else path.parent
+            st = os.stat(ref)
+            os.fchown(fd, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    with os.fdopen(fd, "w") as f:
+        yaml.dump(raw_config, f, sort_keys=False, default_flow_style=False)
+    os.replace(tmp_path, inv_path)
+
+
 def gen_password(username, host):
     """Prompt operator for new password or generate a deterministic high-entropy one."""
+    global SEED
     pw = tty_prompt(f"Enter password for {username} on {host} [Press Enter to auto-generate]: ")
     if not pw:
-        seed = os.environ.get("seed_val", os.environ.get("SEED_VAL", "CCDC2026SecureSeed!"))
-        derived = hashlib.sha256(f"{username}{host}{seed}".encode()).hexdigest()[:20]
+        if not SEED:
+            SEED = ask_seed()
+        derived = hashlib.sha256(f"{username}{host}{SEED}".encode()).hexdigest()[:20]
         pw = f"{derived}B@LL5"
         tty_print(f"  -> Generated deterministic password: {pw}")
     return pw
@@ -305,7 +375,20 @@ def run_privileged_command(client, command, login_user, password, timeout=15):
 # MAIN INTERACTIVE AUDIT WORKFLOW (METHOD 2)
 # =============================================================================
 def main():
+    global SEED
+    if not has_terminal():
+        sys.stderr.write(
+            "[-] The Egg Candler needs an interactive terminal but was started without one, so it made NO changes.\n"
+            "    Recent Ansible versions run playbook tasks detached from your terminal, so it cannot prompt from inside quail.yml.\n"
+            "    Run it directly instead:   ./egg_candler.sh\n"
+            "    Then verify with:          ansible-playbook playbooks/quail.yml -e \"seed_val=$SEED candler=false\"\n"
+        )
+        sys.exit(3)
+
     inv_path, raw_config, targets, inv_type = load_inventory()
+    SEED = resolve_seed(raw_config)
+    if SEED in PUBLISHED_EXAMPLE_SEEDS:
+        tty_print("[!] WARNING: the rotation seed is the example from the public README - anyone can derive these passwords.")
     global_policy = raw_config.get("global_policy", {})
     timed_out_hosts = []
 
@@ -468,7 +551,7 @@ def main():
         for username in root_uid_users:
             tty_print(f"[CRITICAL ALERT] User '{username}' has UID 0 (Acting as root backdoor!)")
             user_input = "0"
-            while user_input not in "rdi":
+            while user_input not in ("r", "d", "i"):
                 user_input = tty_prompt(f"Select action for UID 0 backdoor '{username}': [r=reassign UID, d=delete user, i=ignore]: ")
             if user_input == "r":
                 uid_reassignments.append((username, next_uid))
@@ -482,7 +565,7 @@ def main():
         for username in root_gid_users:
             tty_print(f"[WARNING] User '{username}' has primary GID 0 (In root group!)")
             user_input = "0"
-            while user_input not in "rdi":
+            while user_input not in ("r", "d", "i"):
                 user_input = tty_prompt(f"Select action for root GID user '{username}': [r=reassign GID, d=delete user, i=ignore]: ")
             if user_input == "r":
                 gid_reassignments.append((username, next_gid))
@@ -513,7 +596,7 @@ def main():
             policy = global_policy.get(username, "ask")
             if policy == "ask":
                 user_input = "0"
-                while user_input not in "rAhiNXd":
+                while user_input not in ("r", "A", "h", "i", "N", "X", "d"):
                     user_input = tty_prompt(
                         f"    Action for '{username}'? [r=rotate, A=always rotate, h=always for host, i=ignore, N=never rotate (blacklist), X=never rotate for host, d=delete]: "
                     )
@@ -667,13 +750,13 @@ def main():
                 href["whitelist"] = sorted(list(cur_wl))
 
         ssh.close()
+        # Save after every host so an interruption can't lose passwords that were already rotated.
+        save_inventory(inv_path, raw_config, global_policy)
 
     # Step 5: Save updated choices back to nest.yaml
     tty_print("")
     tty_print(f"[*] Writing updated audit policies and rotated credentials to {inv_path}...")
-    raw_config["global_policy"] = global_policy
-    with open(inv_path, "w") as f:
-        yaml.dump(raw_config, f, sort_keys=False, default_flow_style=False)
+    save_inventory(inv_path, raw_config, global_policy)
     tty_print(f"[✓] Inventory {inv_path} successfully saved.")
 
     # Alert operator if any hosts timed out or were skipped
@@ -697,4 +780,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (InputClosed, KeyboardInterrupt):
+        sys.stderr.write("\n[-] Stopped by operator. Hosts finished before this point are saved in the inventory.\n")
+        sys.exit(130)

@@ -26,15 +26,36 @@
     wazuh_version: "4.9"
 
   tasks:
-    - name: Auto-detect Jumpbox IP on the 192.168.220.0/24 network
+    - name: Detect sudo-rs on the jumpbox (Ansible cannot answer its password prompt)
       ansible.builtin.shell: |
+        if sudo --version 2>/dev/null | head -n 1 | grep -qi 'sudo-rs' && [ -x /usr/bin/sudo.ws ]; then
+          echo /usr/bin/sudo.ws
+        fi
+      register: jump_sudo_ws
+      changed_when: false
+      failed_when: false
+
+    - name: Use the classic sudo (sudo.ws) for become on the jumpbox
+      ansible.builtin.set_fact:
+        ansible_become_exe: "{{ jump_sudo_ws.stdout | trim }}"
+      when: (jump_sudo_ws.stdout | default('') | trim | length) > 0
+
+    - name: Auto-detect the Jumpbox IP the targets route through (falls back to 192.168.220.0/24)
+      ansible.builtin.shell: |
+        for ip in {{ gf_target_ips | map('quote') | join(' ') }}; do
+          case "$ip" in 127.*|localhost|::1) continue ;; esac
+          src=$(ip -4 route get "$ip" 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
+          if [ -n "$src" ]; then echo "$src"; exit 0; fi
+        done
         ip -4 -o addr show | awk '/192\.168\.220\./ {split($4, a, "/"); print a[1]; exit}'
+      vars:
+        gf_target_ips: "{{ ((groups['linux'] | default([])) + (groups['windows'] | default([]))) | map('extract', hostvars, 'ansible_host') | map('default', '') | select | list }}"
       register: detected_ip
       changed_when: false
 
     - name: Set Wazuh Manager IP fact globally
       ansible.builtin.set_fact:
-        resolved_manager_ip: "{{ wazuh_manager_ip | default((detected_ip.stdout | trim) if (detected_ip.stdout | trim | length > 0) else ansible_default_ipv4.address) }}"
+        resolved_manager_ip: "{{ wazuh_manager_ip | default((detected_ip.stdout | trim) if (detected_ip.stdout | trim | length > 0) else ansible_facts['default_ipv4']['address']) }}"
 
     - name: Display target Wazuh Manager IP
       ansible.builtin.debug:
@@ -47,6 +68,7 @@
       timeout: 5
       changed_when: false
       ignore_errors: true
+      ignore_unreachable: true
       register: jumpbox_become_test
 
     - name: Prompt for Jumpbox sudo password if needed
@@ -54,7 +76,7 @@
         prompt: "Enter Jumpbox local sudo password for Wazuh installation (leave empty to skip prompt)"
         echo: false
       register: jumpbox_sudo_prompt
-      when: jumpbox_become_test.failed | default(false)
+      when: (jumpbox_become_test.failed | default(false)) or (jumpbox_become_test.unreachable | default(false))
 
     - name: Set Jumpbox become password in memory
       ansible.builtin.set_fact:
@@ -111,6 +133,8 @@
       ansible.builtin.shell: |
         tar -axf /tmp/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt -O > "{{ playbook_dir }}/../wazuh_credentials.txt"
         chmod 600 "{{ playbook_dir }}/../wazuh_credentials.txt"
+        # Hand the file to the operator so the next (non-root) task can sync it into nest.yaml
+        chown "{{ ansible_facts['user_id'] }}" "{{ playbook_dir }}/../wazuh_credentials.txt"
       become: true
       when:
         - manager_status.rc != 0
@@ -228,6 +252,7 @@
 - name: Deploy Wazuh Agent to Linux Hosts
   hosts: linux
   remote_user: root
+  become: true
   gather_facts: false
   ignore_unreachable: true
   vars:
@@ -273,14 +298,14 @@
             src: "{{ files_dir }}/wazuh-agent_{{ wazuh_agent_version }}_amd64.deb"
             dest: /tmp/wazuh-agent.deb
           when:
-            - ansible_os_family == "Debian"
+            - ansible_facts['os_family'] == "Debian"
             - not ossec_bin.stat.exists
 
         - name: Install Wazuh agent from local .deb (Debian/Ubuntu)
           ansible.builtin.apt:
             deb: /tmp/wazuh-agent.deb
           when:
-            - ansible_os_family == "Debian"
+            - ansible_facts['os_family'] == "Debian"
             - not ossec_bin.stat.exists
           notify: restart wazuh-agent
 
@@ -289,7 +314,7 @@
             src: "{{ files_dir }}/wazuh-agent-{{ wazuh_agent_version }}.x86_64.rpm"
             dest: /tmp/wazuh-agent.rpm
           when:
-            - ansible_os_family == "RedHat"
+            - ansible_facts['os_family'] == "RedHat"
             - not ossec_bin.stat.exists
 
         - name: Install Wazuh agent from local .rpm (RHEL/CentOS/Rocky/Fedora)
@@ -297,7 +322,7 @@
             name: /tmp/wazuh-agent.rpm
             disable_gpg_check: true
           when:
-            - ansible_os_family == "RedHat"
+            - ansible_facts['os_family'] == "RedHat"
             - not ossec_bin.stat.exists
           notify: restart wazuh-agent
 
@@ -353,7 +378,7 @@
                   <location>/var/log/audit/audit.log</location>
                 </localfile>
               </ossec_config>
-          when: ansible_os_family in ["Debian", "RedHat"]
+          when: ansible_facts['os_family'] in ["Debian", "RedHat"]
           notify: restart wazuh-agent
 
         - name: Ensure Wazuh Agent is enabled and running
@@ -361,7 +386,7 @@
             name: wazuh-agent
             state: started
             enabled: true
-          when: ansible_os_family in ["Debian", "RedHat"]
+          when: ansible_facts['os_family'] in ["Debian", "RedHat"]
 
         - name: Mark Linux Wazuh deployment completed
           ansible.builtin.set_fact:

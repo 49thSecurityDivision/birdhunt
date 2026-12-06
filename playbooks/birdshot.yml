@@ -10,10 +10,12 @@
 #   Phase 3B (pheasant.yml): Linux Defensive Tooling Deployment
 #   Phase 4 (guineafowl.yml): Wazuh SIEM & Sysmon Deployment
 #
-# Usage:
-#   ansible-playbook playbooks/birdshot.yml -e "seed_val=CCDC2026SecureSeed!"
+# Usage ($SEED = your team's secret seed - never the example from the README):
+#   ./egg_candler.sh                     # interactive Linux audit first (needs your terminal)
+#   ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED candler=false"
+#   ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED interactive=false"   # unattended Linux batch rotation
 #   ansible-playbook playbooks/birdshot.yml --tags map
-#   ansible-playbook playbooks/birdshot.yml --tags passwords -e "seed_val=CCDC2026SecureSeed!"
+#   ansible-playbook playbooks/birdshot.yml --tags passwords -e "seed_val=$SEED candler=false"
 #   ansible-playbook playbooks/birdshot.yml --tags tools
 #   ansible-playbook playbooks/birdshot.yml --tags wazuh
 # =============================================================================

@@ -2,9 +2,12 @@
 # =============================================================================
 # WINDOWS DEFENSIVE TOOLING DEPLOYMENT (PARTRIDGE)
 #
-# Downloads Sysinternals Suite and Malwarebytes offline installer,
-# extracts Sysinternals to C:\Tools\Sysinternals, and adds it to the system PATH.
-# Enforces preflight reachability, 60s task timeout, auto-skip, and alerts.
+# Pushes the Sysinternals Suite and Malwarebytes offline installer staged in
+# playbooks/files/ (reassembled by hatch_egg.sh), so targets need NO internet.
+# Falls back to downloading on the target only if a file isn't staged on the jumpbox.
+# Extracts Sysinternals to C:\Tools\Sysinternals and adds it to the system PATH.
+# Enforces preflight reachability, 60s task timeout (15 min for the large
+# installer transfers), auto-skip, and alerts.
 # =============================================================================
 
 - name: Download Sysinternals Suite and Malwarebytes for Windows
@@ -16,6 +19,9 @@
     sysinternals_dir: 'C:\Tools\Sysinternals'
     sysinternals_url: 'https://download.sysinternals.com/files/SysinternalsSuite.zip'
     malwarebytes_url: 'https://downloads.malwarebytes.com/file/mb5_offline'
+    # Copies on the jumpbox (hatch_egg.sh reassembles them from the .part_* chunks)
+    staged_sysinternals: "{{ playbook_dir }}/files/SysinternalsSuite.zip"
+    staged_malwarebytes: "{{ playbook_dir }}/files/MBSetup.exe"
 
   tasks:
     - name: Mark targeted Windows hosts
@@ -42,16 +48,29 @@
             - "{{ download_dir }}"
             - "{{ sysinternals_dir }}"
 
-        - name: Download Sysinternals Suite ZIP archive
+        # Large transfers over WinRM need far longer than the 60s default task timeout
+        - name: Copy staged Sysinternals Suite from the jumpbox (no internet needed on the target)
+          ansible.windows.win_copy:
+            src: "{{ staged_sysinternals }}"
+            dest: "{{ download_dir }}\\SysinternalsSuite.zip"
+          timeout: 900
+          when: staged_sysinternals is file
+
+        - name: Download Sysinternals Suite ZIP archive (not staged on the jumpbox)
           ansible.windows.win_get_url:
             url: "{{ sysinternals_url }}"
             dest: "{{ download_dir }}\\SysinternalsSuite.zip"
             force: false
+          timeout: 900
+          when: staged_sysinternals is not file
 
         - name: Extract Sysinternals Suite to target directory
           community.windows.win_unzip:
             src: "{{ download_dir }}\\SysinternalsSuite.zip"
             dest: "{{ sysinternals_dir }}"
+            # Don't re-extract on re-runs: overwriting tools that are open (e.g. procexp) fails
+            creates: "{{ sysinternals_dir }}\\procexp.exe"
+          timeout: 300
 
         - name: Add Sysinternals directory to system PATH
           ansible.windows.win_path:
@@ -60,11 +79,20 @@
             scope: machine
             state: present
 
-        - name: Download Malwarebytes offline installer
+        - name: Copy staged Malwarebytes offline installer from the jumpbox
+          ansible.windows.win_copy:
+            src: "{{ staged_malwarebytes }}"
+            dest: "{{ download_dir }}\\MBSetup.exe"
+          timeout: 900
+          when: staged_malwarebytes is file
+
+        - name: Download Malwarebytes offline installer (not staged on the jumpbox)
           ansible.windows.win_get_url:
             url: "{{ malwarebytes_url }}"
             dest: "{{ download_dir }}\\MBSetup.exe"
             force: false
+          timeout: 900
+          when: staged_malwarebytes is not file
 
         - name: Mark Windows tooling deployment completed
           ansible.builtin.set_fact:

@@ -6,6 +6,12 @@
 # operator's console, prompting for rogue UID 0 / GID 0 accounts and user
 # rotation/blacklisting decisions, and persisting all passwords to nest.yaml.
 #
+# Recent Ansible versions run tasks without access to your terminal, so the Egg Candler
+# usually cannot prompt from inside this playbook. Recommended flow:
+#   ./egg_candler.sh                                                         (interactive)
+#   ansible-playbook playbooks/quail.yml -e "seed_val=$SEED candler=false"   (verify & harden)
+# If the candler cannot prompt, this playbook says so loudly; nothing is rotated.
+#
 # Can be run in automated non-interactive batch mode by passing:
 #   -e "interactive=false" or -e "batch=true" (with seed_val set)
 # Enforces preflight reachability, 60s task timeout, auto-skip, and alerts.
@@ -23,8 +29,9 @@
     - users
     - linux_passwords
   vars:
-    # Enabled by default; set -e "interactive=false" or -e "batch=true" to bypass
-    run_candler: "{{ interactive | default(true) | bool and not (batch | default(false) | bool) }}"
+    # Enabled by default; set -e "interactive=false" or -e "batch=true" to bypass.
+    # -e "candler=false" skips only this step (use it after running ./egg_candler.sh yourself).
+    run_candler: "{{ interactive | default(true) | bool and not (batch | default(false) | bool) and (candler | default(true) | bool) }}"
 
   tasks:
     - name: Launch Egg Candler interactive auditor (Method 2)
@@ -33,7 +40,28 @@
       environment:
         LIMIT_HOSTS: "{{ ansible_limit | default('') }}"
         SEED_VAL: "{{ seed_val | default('') }}"
+      register: candler_run
+      # rc 3 = the candler found no terminal to prompt on and made no changes (reported below)
+      failed_when: (candler_run.rc | default(0)) not in [0, 3]
       when: run_candler | bool
+
+    - name: Remember that the Egg Candler could not prompt
+      ansible.builtin.set_fact:
+        candler_no_tty: true
+      when:
+        - run_candler | bool
+        - (candler_run.rc | default(0)) == 3
+
+    - name: WARNING - Interactive Linux audit did NOT run (no passwords rotated)
+      ansible.builtin.debug:
+        msg: |
+          [!] The Egg Candler could not prompt you: Ansible {{ ansible_version.full }} runs tasks without
+              access to your terminal, so it made NO changes. Run it directly in your terminal, then verify:
+                  ./egg_candler.sh
+                  ansible-playbook playbooks/quail.yml -e "seed_val=$SEED candler=false"
+              Or rotate non-interactively from the seed instead:
+                  ansible-playbook playbooks/quail.yml -e "seed_val=$SEED interactive=false"
+      when: candler_no_tty | default(false)
 
     - name: Reload inventory from nest.yaml after interactive updates
       ansible.builtin.meta: refresh_inventory
@@ -60,6 +88,14 @@
     - name: Mark targeted Linux hosts
       ansible.builtin.set_fact:
         quail_targeted: true
+
+    - name: Refuse the public example seed for batch rotation
+      ansible.builtin.assert:
+        that:
+          - (seed_val | default('')) != 'CCDC2026SecureSeed!'
+        fail_msg: "seed_val is the example seed published in the BirdHunt repo - anyone could derive these passwords. Pass your team's seed: -e seed_val=..."
+      when: run_batch_rotation | bool
+      run_once: true
 
     - name: Preflight SSH reachability check
       ansible.builtin.ping:
@@ -396,7 +432,9 @@
 
         - name: Report audit/rotation summary
           ansible.builtin.debug:
-            msg: "Successfully audited {{ inventory_hostname }} (credentials verified and secured)."
+            msg: >-
+              Audited {{ inventory_hostname }}: backups taken, UID 0 / blacklist checks applied.
+              {% if run_batch_rotation | bool %}Batch mode rotated {{ batch_rotated_passwords | default({}) | length }} password(s).{% elif hostvars['localhost'].candler_no_tty | default(false) %}Passwords were NOT rotated (the Egg Candler could not prompt - see the alert at the end).{% else %}Password rotation was handled by the Egg Candler.{% endif %}
 
       rescue:
         - name: Handle Linux host timeout or failure gracefully
@@ -468,3 +506,17 @@
               ansible-playbook playbooks/quail.yml --limit "{{ skipped_linux | join(',') }}"
           =====================================================================
       when: (skipped_linux | length) > 0
+
+    - name: ALERT - Linux passwords were NOT rotated (Egg Candler had no terminal)
+      ansible.builtin.debug:
+        msg: |
+          =====================================================================
+          [!] CRITICAL OPERATOR ALERT: LINUX PASSWORDS WERE NOT ROTATED.
+          The interactive Egg Candler could not prompt you (Ansible runs tasks
+          without your terminal), so it changed nothing. Do one of these now:
+              ./egg_candler.sh
+              ansible-playbook playbooks/quail.yml -e "seed_val=$SEED candler=false"
+          or rotate non-interactively from the seed:
+              ansible-playbook playbooks/quail.yml -e "seed_val=$SEED interactive=false"
+          =====================================================================
+      when: candler_no_tty | default(false)

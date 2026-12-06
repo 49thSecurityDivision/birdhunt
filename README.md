@@ -34,7 +34,8 @@ Pre-build and air-gap the immutable container so you have **zero** dependency is
 ./bake_egg.sh
 
 # 2. At competition: run playbooks inside the pre-built container
-./crack_egg.sh playbooks/birdshot.yml -e "seed_val=CCDC2026SecureSeed!"
+./crack_egg.sh ./egg_candler.sh
+./crack_egg.sh playbooks/birdshot.yml -e "seed_val=$SEED candler=false"
 ./crack_egg.sh playbooks/snipe.yml
 ```
 
@@ -47,16 +48,20 @@ sudo ./hatch_egg.sh
 # 1. Build your inventory and verify connectivity:
 ./lay_egg.sh
 
-# 2. Run initial Bird Shot master playbook:
-ansible-playbook playbooks/birdshot.yml -e "seed_val=CCDC2026SecureSeed!"
+# 2. Interactive Linux audit (needs your terminal), then the Bird Shot master playbook:
+./egg_candler.sh
+ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED candler=false"
+#    (or fully unattended, batch-rotating Linux passwords from the seed:
+#     ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED interactive=false")
 ```
+> `$SEED` is your team's secret rotation seed. Every auto-generated password is derived from it, so never reuse a seed that has appeared in this repository.
 
 ### Execution Commands (Bare-Metal or via `./crack_egg.sh`)
 | Phase / Objective | Obfuscated Playbook | Bare-Metal Command | Containerized Command |
 | :--- | :--- | :--- | :--- |
 | **All-in-One Execution** | `birdshot.yml` | `ansible-playbook playbooks/birdshot.yml -e "seed_val=..."` | `./crack_egg.sh playbooks/birdshot.yml -e "seed_val=..."` |
 | **Phase 1: Network Map** | `snipe.yml` | `ansible-playbook playbooks/snipe.yml` | `./crack_egg.sh playbooks/snipe.yml` |
-| **Phase 2A: Linux Audit & Passwords** | `quail.yml` | `ansible-playbook playbooks/quail.yml` *(interactive)* | `./crack_egg.sh playbooks/quail.yml` |
+| **Phase 2A: Linux Audit & Passwords** | `quail.yml` | `./egg_candler.sh`, then `ansible-playbook playbooks/quail.yml -e "seed_val=... candler=false"` | `./crack_egg.sh ./egg_candler.sh`, then `./crack_egg.sh playbooks/quail.yml -e "seed_val=... candler=false"` |
 | **Interactive Linux Auditor** | `candled_egg.py` | `./egg_candler.sh` | `./crack_egg.sh ./egg_candler.sh` |
 | **Phase 2B: Windows & AD Passwords** | `turkey.yml` | `ansible-playbook playbooks/turkey.yml -e "seed_val=..."` | `./crack_egg.sh playbooks/turkey.yml -e "seed_val=..."` |
 | **Phase 3A: Windows Tools** | `partridge.yml` | `ansible-playbook playbooks/partridge.yml` | `./crack_egg.sh playbooks/partridge.yml` |
@@ -102,7 +107,7 @@ BirdHunt/
     ├── bake_egg.sh                # [Bake Egg] Ansible Builder pipeline & tar exporter
     ├── crack_egg.sh               # [Crack Egg] Containerized execution runner
     ├── hatch_egg.sh               # [Hatch Egg] Jumpbox dependency installer
-    ├── lay_egg.sh                 # [Lay Egg] Pre-downloads all offline artifacts & tools
+    ├── lay_egg.sh                 # [Lay Egg] Interactive nest.yaml inventory wizard & ping test
     ├── egg_candler.sh             # [Egg Candler] Helper launcher for user account auditing
     └── candled_egg.py             # [Candled Egg] Original Paramiko Python audit script
 ```

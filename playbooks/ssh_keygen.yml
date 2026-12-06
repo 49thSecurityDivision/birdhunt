@@ -1,28 +1,58 @@
+---
+# =============================================================================
+# SSH KEY GENERATION & DISTRIBUTION (SSH_KEYGEN)
+#
+# Generates a passphrase-protected ed25519 keypair on the jumpbox for each Linux
+# host (~/.ssh/id_ed25519_<host>) and adds its public key to root's authorized_keys
+# on that host. End goal: log in from the jumpbox with keys instead of passwords.
+#
+# HOW TO RUN (from the repo root on the jumpbox; nest.yaml and the bundled
+# community.crypto collection are picked up from ansible.cfg):
+#   ansible-playbook playbooks/ssh_keygen.yml
+#   (it prompts for the passphrase; -e "passphrase=..." also works but lands in shell history)
+#
+# Each key's own passphrase is:  'root' + <inventory hostname> + md5(<your passphrase>)
+#   e.g. for balrog:
+#   read -rs P; printf 'root%s%s\n' balrog "$(printf %s "$P" | md5sum | cut -d' ' -f1)"
+#
+# Unlock the keys locally, then ssh root@<host>:
+#   eval "$(ssh-agent -s)"
+#   ssh-add ~/.ssh/id_ed25519_balrog
+#   ssh-add ~/.ssh/id_ed25519_donut
+#   ssh-add ~/.ssh/id_ed25519_brassknuckels
+#
+# Optional, ONLY after key logins work and only if the scoring engine doesn't log in
+# with SSH passwords - disable password logins:
+#   ansible linux -b -m shell -a "sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && (systemctl reload ssh || systemctl reload sshd)"
+#   ansible balrog -b -m shell -a "sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && rc-service sshd reload"
+#   (Ubuntu 22.04+ can re-enable it in /etc/ssh/sshd_config.d/*.conf - check there too.)
+# =============================================================================
 
-## HOW TO RUN: 
-
-## 1. Get on jump box
-## 2. Install Crypto collection : ansible-galaxy collection install community.crypto
-## 3. Run command (e.g) : ansible-playbook -i Inventory.yml PLAYBOOKS/linux-ssh-keys.yaml -e "passphrase=WeLoveLunarMining!"
-## 4. Run Command (Disables password auth)  : ansible linux -i Inventory.yml -m shell -a "sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && systemctl reload ssh" -b
-## 5. Run Command (Same as above but just for Balrog since it runs Alpine) : ansible balrog -i Inventory.yml -m shell -a "sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && rc-service sshd reload" -b
-## 6. Start local ssh agent : eval "$(ssh-agent -s)"
-## 7. Unlock keys locally (per machine) : ssh-add ~/.ssh/id_ed25519_balrogssh-add ~/.ssh/id_ed25519_donutssh-add ~/.ssh/id_ed25519_brassknuckels
-## 8. ssh root@...
-
-## End goal: Can just remote in from Jump box, remote nodes match their public keys with its private. 
-
-# 1. Targets the 'linux' group from Inventory.yml and logs in as root
+# 1. Targets the 'linux' group from nest.yaml and logs in as root
 - name: Create and distribute SSH keys for Linux hosts
   hosts: linux
   remote_user: root
   gather_facts: false
   ignore_unreachable: true
+  vars_prompt:
+    # Skipped when you pass -e "passphrase=..."
+    - name: passphrase
+      prompt: "Passphrase that protects the generated SSH keys"
+      private: true
+      confirm: true
 
   tasks:
     - name: Mark targeted Linux hosts
       ansible.builtin.set_fact:
         sshkey_targeted: true
+
+    - name: Require a key passphrase
+      ansible.builtin.assert:
+        that:
+          - passphrase is defined
+          - passphrase | length > 0
+        fail_msg: 'No passphrase given. Run ansible-playbook playbooks/ssh_keygen.yml in a terminal (it prompts), or add -e "passphrase=..."'
+      run_once: true
 
     - name: Preflight SSH reachability check
       ansible.builtin.ping:
@@ -36,6 +66,14 @@
 
     - name: SSH Key Generation & Distribution Block (60s Task Timeout)
       block:
+        - name: Ensure ~/.ssh exists on the jumpbox
+          ansible.builtin.file:
+            path: "~/.ssh"
+            state: directory
+            mode: "0700"
+          delegate_to: localhost
+          run_once: true
+
         # 2. Tells Ansible to run this step locally on the jump box, not the remote router
         - name: Generate a unique ed25519 SSH keypair locally for each host
           delegate_to: localhost
@@ -44,7 +82,8 @@
             path: "~/.ssh/id_ed25519_{{ inventory_hostname }}"
             # 4. Use the secure ed25519 cryptographic algorithm
             type: ed25519
-            # 5. Generate a unique passphrase to protect the private key using MD5 hash logic
+            # 5. Unique per-host passphrase: 'root' + hostname + md5(passphrase)
+            #    (the hash filter binds tighter than ~, so only the passphrase is hashed)
             passphrase: "{{ 'root' ~ inventory_hostname ~ passphrase | hash('md5') }}"
             # 6. Does not overwrite the key if one already exists, prevents lockouts
             force: no

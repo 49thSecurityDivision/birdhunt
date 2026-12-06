@@ -160,6 +160,20 @@
   vars:
     graph_dir: "{{ playbook_dir }}/../network-maps"
   tasks:
+    - name: Detect sudo-rs on the jumpbox (Ansible cannot answer its password prompt)
+      ansible.builtin.shell: |
+        if sudo --version 2>/dev/null | head -n 1 | grep -qi 'sudo-rs' && [ -x /usr/bin/sudo.ws ]; then
+          echo /usr/bin/sudo.ws
+        fi
+      register: jump_sudo_ws
+      changed_when: false
+      failed_when: false
+
+    - name: Use the classic sudo (sudo.ws) for become on the jumpbox
+      ansible.builtin.set_fact:
+        ansible_become_exe: "{{ jump_sudo_ws.stdout | trim }}"
+      when: (jump_sudo_ws.stdout | default('') | trim | length) > 0
+
     - name: Check if Graphviz (dot) is already installed
       ansible.builtin.command: which dot
       register: dot_check
@@ -167,12 +181,14 @@
       ignore_errors: true
 
     - name: Ensure Graphviz is installed (if missing)
-      ansible.builtin.apt:
+      ansible.builtin.package:
         name: graphviz
         state: present
       become: true
       when: dot_check.rc | default(1) != 0
       ignore_errors: true
+      # A sudo password failure is reported as "unreachable", which ignore_errors does not cover
+      ignore_unreachable: true
  
     - name: Collect the jumpbox's own network state (privileged)
       ansible.builtin.shell: |
@@ -204,6 +220,8 @@
       changed_when: false
       become: true
       ignore_errors: true
+      # Without a working sudo password this is "unreachable"; keep going to the unprivileged fallback
+      ignore_unreachable: true
 
     - name: Collect the jumpbox's own network state (unprivileged fallback)
       ansible.builtin.shell: |
@@ -232,11 +250,11 @@
         PYEOF
       register: jump_report_unpriv
       changed_when: false
-      when: jump_report_priv.failed | default(true)
+      when: (jump_report_priv.failed | default(true)) or (jump_report_priv.unreachable | default(false))
 
     - name: Select jumpbox network report
       ansible.builtin.set_fact:
-        jump_report: "{{ jump_report_unpriv if (jump_report_priv.failed | default(true)) else jump_report_priv }}"
+        jump_report: "{{ jump_report_unpriv if ((jump_report_priv.failed | default(true)) or (jump_report_priv.unreachable | default(false))) else jump_report_priv }}"
  
     - name: Store jumpbox node report
       ansible.builtin.set_fact:
@@ -244,7 +262,7 @@
  
     - name: Timestamp for this run
       ansible.builtin.set_fact:
-        ts: "{{ '%Y%m%d-%H%M%S' | strftime(ansible_date_time.epoch) }}"
+        ts: "{{ '%Y%m%d-%H%M%S' | strftime(ansible_facts['date_time']['epoch']) }}"
  
     - name: Build the Graphviz DOT file and JSON sidecar
       ansible.builtin.shell: |
@@ -365,7 +383,7 @@
         OUTDIR: "{{ graph_dir }}"
         DOTPATH: "{{ graph_dir }}/network-{{ ts }}.dot"
         JSONPATH: "{{ graph_dir }}/network-{{ ts }}.json"
-        JUMP_IP: "{{ ansible_default_ipv4.address | default('') }}"
+        JUMP_IP: "{{ ansible_facts['default_ipv4']['address'] | default('') }}"
         WIN: "{{ groups['windows'] | default([]) | to_json }}"
         LIN: "{{ groups['linux'] | default([]) | to_json }}"
         JUMP: "{{ groups['jumpbox'] | default([]) | to_json }}"

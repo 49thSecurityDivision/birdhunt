@@ -16,6 +16,26 @@ import yaml
 from pathlib import Path
 
 
+def write_private(path, text):
+    """Write text to path atomically, readable only by its owner (the inventory holds passwords)."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        # Run as root (e.g. via sudo)? Keep the previous owner (or the folder's), so the
+        # operator who runs ansible-playbook can still read the inventory.
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            ref = path if path.exists() else path.parent
+            st = os.stat(ref)
+            os.fchown(fd, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def find_nest_path():
     env_path = os.environ.get("NEST_PATH")
     if env_path:
@@ -134,18 +154,11 @@ def main():
         print("No matching hosts in nest.yaml to update.")
         return
 
-    # Backup before overwriting
+    # Backup before overwriting (both files hold passwords: owner-only)
     if nest_path.stat().st_size > 50:
-        shutil.copyfile(nest_path, nest_path.with_suffix(".yaml.bak"))
+        write_private(nest_path.with_suffix(".yaml.bak"), nest_path.read_text())
 
-    tmp_path = nest_path.with_suffix(".yaml.tmp")
-    with open(tmp_path, "w") as f:
-        yaml.dump(nest_data, f, sort_keys=False, default_flow_style=False)
-    try:
-        os.chmod(tmp_path, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp_path, nest_path)
+    write_private(nest_path, yaml.dump(nest_data, sort_keys=False, default_flow_style=False))
     print(f"[✓] Updated nest.yaml credentials for {len(updated_hosts)} host(s): {', '.join(updated_hosts)}")
 
 
