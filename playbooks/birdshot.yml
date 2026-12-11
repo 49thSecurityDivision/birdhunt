@@ -10,12 +10,12 @@
 #   Phase 3B (pheasant.yml): Linux Defensive Tooling Deployment
 #   Phase 4 (guineafowl.yml): Wazuh SIEM & Sysmon Deployment
 #
-# Usage ($SEED = your team's secret seed - never the example from the README):
+# Usage (the rotation seed comes from nest.yaml, set by ./lay_egg.sh; no -e seed_val needed):
 #   ./egg_candler.sh                     # interactive Linux audit first (needs your terminal)
-#   ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED candler=false"
-#   ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED interactive=false"   # unattended Linux batch rotation
+#   ansible-playbook playbooks/birdshot.yml -e candler=false
+#   ansible-playbook playbooks/birdshot.yml -e interactive=false   # unattended Linux batch rotation
 #   ansible-playbook playbooks/birdshot.yml --tags map
-#   ansible-playbook playbooks/birdshot.yml --tags passwords -e "seed_val=$SEED candler=false"
+#   ansible-playbook playbooks/birdshot.yml --tags passwords -e candler=false
 #   ansible-playbook playbooks/birdshot.yml --tags tools
 #   ansible-playbook playbooks/birdshot.yml --tags wazuh
 # =============================================================================

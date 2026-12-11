@@ -66,7 +66,7 @@ if [ "$#" -eq 0 ]; then
     echo "    BIRDHUNT - CONTAINERIZED EXECUTION ENVIRONMENT      "
     echo "========================================================"
     echo "Usage:"
-    echo "    ./scripts/crack_egg.sh playbooks/birdshot.yml -e \"seed_val=YourSeed!\""
+    echo "    ./scripts/crack_egg.sh playbooks/birdshot.yml -e candler=false"
     echo "    ./scripts/crack_egg.sh playbooks/snipe.yml"
     echo "    ./scripts/crack_egg.sh playbooks/quail.yml -e \"seed_val=YourSeed!\""
     echo "    ./scripts/crack_egg.sh playbooks/turkey.yml -e \"seed_val=YourSeed!\""

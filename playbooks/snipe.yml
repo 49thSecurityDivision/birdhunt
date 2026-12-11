@@ -2,9 +2,13 @@
 # =============================================================================
 # BIRDHUNT NETWORK MAPPING PLAYBOOK
 #
-# Collects active listening ports and established connections from all
-# Linux and Windows nodes, then aggregates and renders a network diagram
-# on the jumpbox via Graphviz.
+# Collects active listening ports, established connections and the OS from all
+# Linux and Windows nodes, then writes on the jumpbox, in network-maps/:
+#   inventory-<time>.md / .csv  asset inventory (host, IP, OS, role guess, services,
+#                               who talks to whom): written first, so it always exists
+#   network-<time>.json         everything collected
+#   network-<time>.png / .svg   the Graphviz map (drawn last; a drawing failure no
+#                               longer loses the data)
 # =============================================================================
 
 - name: Collect network state from Linux hosts
@@ -84,7 +88,17 @@
                 if ip in ("127.0.0.1", "::1", "*"):
                     continue
                 conns.append({"remote_ip": ip, "remote_port": rp})
-        print(json.dumps({"listening": listening, "connections": conns}))
+        os_name = ""
+        try:
+            with open("/etc/os-release") as f:
+                for line in f:
+                    if line.startswith("PRETTY_NAME="):
+                        os_name = line.split("=", 1)[1].strip().strip('"')
+        except Exception:
+            pass
+        if not os_name:
+            os_name = run("uname -sr", 5).strip()
+        print(json.dumps({"listening": listening, "connections": conns, "os": os_name}))
         PYEOF
       register: lin_report
       timeout: 30
@@ -139,14 +153,18 @@
             ForEach-Object {
               [pscustomobject]@{ remote_ip = [string]$_.RemoteAddress; remote_port = [string]$_.RemotePort }
             }
-          [pscustomobject]@{ listening = @($tcp) + @($udp); connections = @($est) }
+          $osName = [string](Get-CimInstance -ClassName Win32_OperatingSystem).Caption
+          # Return ONE JSON string: win_powershell turns objects nested more than two levels
+          # deep into plain text, which is what crashed the map builder during the exam
+          [pscustomobject]@{ listening = @($tcp) + @($udp); connections = @($est); os = $osName } |
+            ConvertTo-Json -Depth 5 -Compress
       register: win_report
       timeout: 30
       ignore_errors: true
 
     - name: Store Windows node report
       ansible.builtin.set_fact:
-        node_report: "{{ win_report.output[0] }}"
+        node_report: "{{ (win_report.output[-1] | from_json) if (win_report.output[-1] is string) else win_report.output[-1] }}"
       when:
         - win_report is defined
         - win_report.output is defined
@@ -264,150 +282,272 @@
       ansible.builtin.set_fact:
         ts: "{{ '%Y%m%d-%H%M%S' | strftime(ansible_facts['date_time']['epoch']) }}"
  
-    - name: Build the Graphviz DOT file and JSON sidecar
+    - name: Write the asset inventory, the JSON sidecar and the Graphviz DOT file
       ansible.builtin.shell: |
         python3 - <<'PYEOF'
-        import os, json
- 
+        import csv, json, os, traceback
+
         reports = json.loads(os.environ['REPORTS'])
         ips     = json.loads(os.environ['IPS'])
         win     = set(json.loads(os.environ['WIN']))
         lin     = set(json.loads(os.environ['LIN']))
         jump    = set(json.loads(os.environ['JUMP']))
         jump_ip = os.environ.get('JUMP_IP', '')
+        jump_os = os.environ.get('JUMP_OS', '').strip()
         outdir  = os.environ['OUTDIR']
         dotpath = os.environ['DOTPATH']
         jsonpath = os.environ['JSONPATH']
- 
+        invstem = os.environ['INVSTEM']
+
         os.makedirs(outdir, exist_ok=True)
- 
-        # The jumpbox has no ansible_host; give it its detected LAN IP.
+
+        def as_dict(x):
+            return x if isinstance(x, dict) else {}
+
+        def entries(x):
+            """A list of objects: a lone object becomes a list; strings and other junk are dropped."""
+            if isinstance(x, dict):
+                x = [x]
+            if not isinstance(x, list):
+                return []
+            return [e for e in x if isinstance(e, dict)]
+
+        reports = {h: as_dict(r) for h, r in reports.items()}
+
+        # The jumpbox has no ansible_host; give it its detected LAN IP and its OS.
         for h in jump:
             if not ips.get(h):
                 ips[h] = jump_ip
- 
+            if jump_os and reports.get(h):
+                reports[h].setdefault('os', jump_os)
+
         ip2host = {ip: h for h, ip in ips.items() if ip}
- 
-        def norm(x):
-            if not x:
-                return []
-            return x if isinstance(x, list) else [x]
- 
+        hosts = sorted(set(list(ips) + list(reports)))
+
+        SERVICES = {
+            '20': 'ftp-data', '21': 'ftp', '22': 'ssh', '23': 'telnet', '25': 'smtp', '53': 'dns',
+            '67': 'dhcp', '69': 'tftp', '80': 'http', '88': 'kerberos', '110': 'pop3', '111': 'rpcbind',
+            '123': 'ntp', '135': 'msrpc', '137': 'netbios-ns', '138': 'netbios-dgm', '139': 'netbios',
+            '143': 'imap', '161': 'snmp', '389': 'ldap', '443': 'https', '445': 'smb', '464': 'kpasswd',
+            '465': 'smtps', '514': 'syslog', '587': 'smtp-submit', '593': 'rpc-http', '636': 'ldaps',
+            '873': 'rsync', '993': 'imaps', '995': 'pop3s', '1433': 'mssql', '1514': 'wazuh-agent',
+            '1515': 'wazuh-enroll', '2049': 'nfs', '3268': 'ldap-gc', '3269': 'ldaps-gc', '3306': 'mysql',
+            '3389': 'rdp', '5432': 'postgres', '5601': 'kibana', '5985': 'winrm', '5986': 'winrm-https',
+            '6379': 'redis', '6443': 'kube-api', '8080': 'http-alt', '8443': 'https-alt', '9200': 'elasticsearch',
+            '10250': 'kubelet', '27017': 'mongodb', '55000': 'wazuh-api',
+        }
+        ROLES = [
+            ('domain controller', {'88', '389'}), ('web', {'80', '443', '8080', '8443'}),
+            ('database', {'3306', '5432', '1433', '27017', '6379'}), ('mail', {'25', '587', '110', '143', '993', '995'}),
+            ('dns', {'53'}), ('ftp', {'21'}), ('file share', {'445', '2049', '139'}), ('kubernetes', {'6443', '10250'}),
+            ('siem', {'1514', '1515', '55000', '9200'}), ('remote desktop', {'3389'}),
+        ]
+
+        listen = {}
+        listen_tcp = {}
+        for h, rep in reports.items():
+            pm, tcp = {}, set()
+            for l in entries(rep.get('listening')):
+                port = str(l.get('port'))
+                pm[port] = l.get('process') or ''
+                if str(l.get('proto', '')).startswith('tcp'):
+                    tcp.add(port)
+            listen[h] = pm
+            listen_tcp[h] = tcp
+
+        # client -> server connections aimed at a port the server listens on
+        edges = []
+        seen_edges = set()
+        others = {}
+        for h, rep in reports.items():
+            for c in entries(rep.get('connections')):
+                rip = str(c.get('remote_ip', '')).strip('[]')
+                rport = str(c.get('remote_port', ''))
+                tgt = ip2host.get(rip)
+                if not tgt:
+                    if rip:
+                        others.setdefault(h, set()).add(f"{rip}:{rport}")
+                    continue
+                if tgt == h or rport not in listen.get(tgt, {}):
+                    continue
+                if (h, tgt, rport) in seen_edges:
+                    continue
+                seen_edges.add((h, tgt, rport))
+                edges.append((h, tgt, rport))
+
+        def group_of(h):
+            return 'jumpbox' if h in jump else 'windows' if h in win else 'linux' if h in lin else ''
+
+        def services_of(h):
+            ports = sorted(listen_tcp.get(h, set()), key=lambda p: int(p) if p.isdigit() else 99999)
+            named = [f"{SERVICES[p]} ({p})" for p in ports if p in SERVICES]
+            rest = [p for p in ports if p not in SERVICES]
+            return named + ([f"tcp {', '.join(rest[:12])}" + (' ...' if len(rest) > 12 else '')] if rest else [])
+
+        def role_of(h):
+            ports = listen_tcp.get(h, set())
+            return ', '.join(name for name, need in ROLES
+                             if (need <= ports if name == 'domain controller' else need & ports)) or '-'
+
+        def svc_label(tgt, port):
+            proc = listen.get(tgt, {}).get(port, '')
+            return SERVICES.get(port) or proc or 'tcp'
+
+        rows = []
+        for h in hosts:
+            rep = reports.get(h) or {}
+            rows.append({
+                'host': h,
+                'ip': ips.get(h, ''),
+                'group': group_of(h),
+                'os': rep.get('os', '') if rep else '',
+                'reachable': 'yes' if rep else 'NO',
+                'role_guess': role_of(h) if rep else '',
+                'services': '; '.join(services_of(h)),
+                'connects_to': '; '.join(f"{t} {svc_label(t, p)}/{p}" for c, t, p in edges if c == h),
+                'connected_from': '; '.join(f"{c} {svc_label(h, p)}/{p}" for c, t, p in edges if t == h),
+                'other_peers': '; '.join(sorted(others.get(h, set()))),
+            })
+
+        # 1. Everything collected, as JSON
+        with open(jsonpath, 'w') as f:
+            json.dump({"ips": ips, "reports": reports}, f, indent=2)
+
+        # 2. The asset inventory (CSV + Markdown), before any drawing can fail
+        with open(invstem + '.csv', 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ['host'])
+            w.writeheader()
+            w.writerows(rows)
+
+        def md(v):
+            return str(v).replace('|', '\\|') or '-'
+
+        with open(invstem + '.md', 'w') as f:
+            f.write('# Asset inventory\n\n')
+            f.write(f"Collected by BirdHunt snipe.yml from live listeners and established connections "
+                    f"on {sum(1 for r in rows if r['reachable'] == 'yes')} of {len(rows)} hosts.\n\n")
+            f.write('| Host | IP | OS | Role (guess) | Services | Connects to | Connected from |\n')
+            f.write('|---|---|---|---|---|---|---|\n')
+            for r in rows:
+                f.write('| ' + ' | '.join(md(r[k]) for k in ('host', 'ip', 'os', 'role_guess', 'services',
+                                                           'connects_to', 'connected_from')) + ' |\n')
+            down = [r['host'] for r in rows if r['reachable'] != 'yes']
+            if down:
+                f.write(f"\nNot reached during this scan: {', '.join(down)}\n")
+            peers = [r for r in rows if r['other_peers']]
+            if peers:
+                f.write('\n## Connections to addresses outside the inventory\n\n'
+                        'Scoring engine, team workstations, or something to investigate.\n\n')
+                for r in peers:
+                    f.write(f"- {r['host']}: {r['other_peers']}\n")
+        print('INVENTORY_WRITTEN')
+
+        # 3. The Graphviz map
         def esc(s):
             s = str(s)
             for a, b in (('&', '&amp;'), ('<', '&lt;'), ('>', '&gt;'), ('"', '&quot;')):
                 s = s.replace(a, b)
             return s
- 
+
         def palette(h):
             if h in jump: return '#fde2b3', '#b8860b'
             if h in win:  return '#d9e8ff', '#2b6cb0'
             if h in lin:  return '#d8f5d8', '#2f855a'
             return '#eeeeee', '#999999'
- 
-        # port -> process, per host, for edge labels and edge filtering
-        listen = {}
-        for h, rep in reports.items():
-            pm = {}
-            for l in norm((rep or {}).get('listening')):
-                pm[str(l.get('port'))] = l.get('process') or ''
-            listen[h] = pm
- 
-        lines = [
-            'digraph network {',
-            '  rankdir=LR;',
-            '  graph [fontname="Helvetica", bgcolor="white", labelloc="t", '
-            'fontsize=18, label="BirdHunt network map"];',
-            '  node [fontname="Helvetica", shape=plaintext];',
-            '  edge [fontname="Helvetica", fontsize=9, color="#555555"];',
-        ]
- 
-        for h in sorted(set(list(ips) + list(reports))):
-            rep = reports.get(h) or {}
-            reachable = bool(rep)
-            fill, border = palette(h)
-            ip = ips.get(h, '')
-            seen = []
-            for l in norm(rep.get('listening')):
-                key = (l.get('proto'), str(l.get('port')), l.get('process') or '')
-                if key not in seen:
-                    seen.append(key)
-            seen.sort(key=lambda k: (k[0], int(k[1]) if str(k[1]).isdigit() else 0))
-            shown = seen[:14]
-            rows = ''
-            for proto, port, proc in shown:
-                rows += ('<tr><td align="left">%s/%s</td>'
-                         '<td align="left">%s</td></tr>' % (esc(proto), esc(port), esc(proc)))
-            if len(seen) > 14:
-                rows += ('<tr><td colspan="2" align="left">+%d more</td></tr>'
-                         % (len(seen) - 14))
-            if not shown:
-                rows = ('<tr><td colspan="2"><i>%s</i></td></tr>'
-                        % ('no listeners seen' if reachable else 'unreachable'))
-            label = (
-                '<<table border="1" cellborder="0" cellspacing="0" cellpadding="3" '
-                'bgcolor="%s" color="%s">'
-                '<tr><td colspan="2"><b>%s</b></td></tr>'
-                '<tr><td colspan="2">%s</td></tr>%s</table>>'
-                % (fill, border, esc(h), esc(ip), rows)
-            )
-            lines.append('  "%s" [label=%s];' % (h, label))
- 
-        # Edges: keep only client -> server connections aimed at a port the
-        # target is actually listening on. Drops ephemeral management noise and
-        # collapses each direction to one edge.
-        edges = set()
-        for h, rep in reports.items():
-            for c in norm((rep or {}).get('connections')):
-                rip = str(c.get('remote_ip', '')).strip('[]')
-                tgt = ip2host.get(rip)
-                if not tgt or tgt == h:
-                    continue
-                rport = str(c.get('remote_port', ''))
-                if rport not in listen.get(tgt, {}):
-                    continue
-                if (h, tgt, rport) in edges:
-                    continue
-                edges.add((h, tgt, rport))
-                svc = listen[tgt].get(rport, '')
-                lbl = (svc + ' ' if svc else '') + rport
-                lines.append('  "%s" -> "%s" [label="%s"];' % (h, tgt, esc(lbl)))
- 
-        lines.append('}')
-        with open(dotpath, 'w') as f:
-            f.write('\n'.join(lines))
-        with open(jsonpath, 'w') as f:
-            json.dump({"ips": ips, "reports": reports}, f, indent=2)
+
+        try:
+            lines = [
+                'digraph network {',
+                '  rankdir=LR;',
+                '  graph [fontname="Helvetica", bgcolor="white", labelloc="t", '
+                'fontsize=18, label="BirdHunt network map"];',
+                '  node [fontname="Helvetica", shape=plaintext];',
+                '  edge [fontname="Helvetica", fontsize=9, color="#555555"];',
+            ]
+            for h in hosts:
+                rep = reports.get(h) or {}
+                reachable = bool(rep)
+                fill, border = palette(h)
+                seen = []
+                for l in entries(rep.get('listening')):
+                    key = (str(l.get('proto', '')), str(l.get('port')), l.get('process') or '')
+                    if key not in seen:
+                        seen.append(key)
+                seen.sort(key=lambda k: (k[0], int(k[1]) if str(k[1]).isdigit() else 0))
+                shown = seen[:14]
+                rows_html = ''
+                for proto, port, proc in shown:
+                    rows_html += ('<tr><td align="left">%s/%s</td>'
+                                  '<td align="left">%s</td></tr>' % (esc(proto), esc(port), esc(proc)))
+                if len(seen) > 14:
+                    rows_html += ('<tr><td colspan="2" align="left">+%d more</td></tr>' % (len(seen) - 14))
+                if not shown:
+                    rows_html = ('<tr><td colspan="2"><i>%s</i></td></tr>'
+                                 % ('no listeners seen' if reachable else 'unreachable'))
+                os_row = ('<tr><td colspan="2">%s</td></tr>' % esc(rep.get('os'))) if rep.get('os') else ''
+                label = (
+                    '<<table border="1" cellborder="0" cellspacing="0" cellpadding="3" '
+                    'bgcolor="%s" color="%s">'
+                    '<tr><td colspan="2"><b>%s</b></td></tr>'
+                    '<tr><td colspan="2">%s</td></tr>%s%s</table>>'
+                    % (fill, border, esc(h), esc(ips.get(h, '')), os_row, rows_html)
+                )
+                lines.append('  "%s" [label=%s];' % (h, label))
+            for c, t, p in edges:
+                svc = listen[t].get(p, '')
+                lbl = (svc + ' ' if svc else '') + p
+                lines.append('  "%s" -> "%s" [label="%s"];' % (c, t, esc(lbl)))
+            lines.append('}')
+            with open(dotpath, 'w') as f:
+                f.write('\n'.join(lines))
+            print('DOT_WRITTEN')
+        except Exception as e:
+            print('DOT_FAILED: %s: %s' % (type(e).__name__, e))
+            traceback.print_exc()
         PYEOF
       environment:
         OUTDIR: "{{ graph_dir }}"
         DOTPATH: "{{ graph_dir }}/network-{{ ts }}.dot"
         JSONPATH: "{{ graph_dir }}/network-{{ ts }}.json"
+        INVSTEM: "{{ graph_dir }}/inventory-{{ ts }}"
         JUMP_IP: "{{ ansible_facts['default_ipv4']['address'] | default('') }}"
+        JUMP_OS: "{{ (ansible_facts['distribution'] | default('')) ~ ' ' ~ (ansible_facts['distribution_version'] | default('')) }}"
         WIN: "{{ groups['windows'] | default([]) | to_json }}"
         LIN: "{{ groups['linux'] | default([]) | to_json }}"
         JUMP: "{{ groups['jumpbox'] | default([]) | to_json }}"
         IPS: "{{ dict(groups['all'] | zip(groups['all'] | map('extract', hostvars, 'ansible_host') | map('default', ''))) | to_json }}"
         REPORTS: "{{ dict(groups['all'] | zip(groups['all'] | map('extract', hostvars, 'node_report') | map('default', {}))) | to_json }}"
+      register: map_build
       changed_when: true
- 
+
     - name: Render PNG
       ansible.builtin.command: >
         dot -Tpng {{ graph_dir }}/network-{{ ts }}.dot
         -o {{ graph_dir }}/network-{{ ts }}.png
+      register: png_render
       changed_when: true
       ignore_errors: true
- 
+      when: "'DOT_WRITTEN' in (map_build.stdout | default(''))"
+
     - name: Render SVG
       ansible.builtin.command: >
         dot -Tsvg {{ graph_dir }}/network-{{ ts }}.dot
         -o {{ graph_dir }}/network-{{ ts }}.svg
       changed_when: true
       ignore_errors: true
- 
+      when: "'DOT_WRITTEN' in (map_build.stdout | default(''))"
+
     - name: Report output location
       ansible.builtin.debug:
-        msg: "Network map written to {{ graph_dir }}/network-{{ ts }}.png (also .svg, .dot, .json)"
+        msg: |-
+          Asset inventory (ready for an inventory inject): {{ graph_dir }}/inventory-{{ ts }}.md  (also .csv)
+          {% if 'DOT_WRITTEN' in (map_build.stdout | default('')) and not (png_render.failed | default(false)) %}
+          Network map: {{ graph_dir }}/network-{{ ts }}.png  (also .svg, .dot, .json)
+          Open it on the jumpbox desktop:  xdg-open {{ graph_dir }}/network-{{ ts }}.png
+          {% else %}
+          Network map was NOT drawn ({{ (map_build.stdout | default('') | regex_search('DOT_FAILED: .*')) | default('Graphviz could not render it', true) }}).
+          Everything collected is still in {{ graph_dir }}/network-{{ ts }}.json and the inventory above.
+          {% endif %}
 
     - name: Evaluate scanned vs skipped hosts
       ansible.builtin.set_fact:

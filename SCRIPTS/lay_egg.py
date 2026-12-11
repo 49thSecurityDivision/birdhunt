@@ -9,10 +9,15 @@ Guides the operator through creating or updating 'nest.yaml' during CCDC:
   3. Supports quick batch paste for rapid Minute-0 ingestion of competition topologies.
   4. Generates a fully formatted, hardened Ansible inventory ('nest.yaml').
   5. Automatically executes 'ansible all -m ping' to verify connectivity in real-time.
+
+Usage:
+  ./lay_egg.sh           build or rebuild nest.yaml (keeps all.vars: saved A/N choices, rotation round)
+  ./lay_egg.sh --seed    change only the rotation seed stored in nest.yaml (every tool reads it there)
 """
 
 import sys
 import os
+import re
 import shutil
 import subprocess
 import yaml
@@ -102,6 +107,17 @@ def load_existing_seed(nest_path):
     except Exception:
         pass
     return ""
+
+
+def load_existing_all_vars(nest_path):
+    """all.vars of the current nest.yaml (saved A/N choices, rotation_round), or {}."""
+    try:
+        with open(nest_path) as f:
+            data = yaml.safe_load(f) or {}
+        all_vars = (data.get("all") or {}).get("vars") or {}
+        return dict(all_vars) if isinstance(all_vars, dict) else {}
+    except Exception:
+        return {}
 
 
 def prompt_seed(existing=""):
@@ -234,6 +250,16 @@ def format_win_user(username, domain):
     return f"{d}\\{u}"
 
 
+def guess_os(hname):
+    """Default OS from the hostname's words (dc01, win-web, exchange, sql01), not substrings:
+    'ccdc-target', 'loadbalancer' and 'mysql01' are not Windows."""
+    windows_words = {"win", "windows", "dc", "pdc", "rodc", "ad", "exchange", "exch", "sql", "mssql", "iis"}
+    for tok in re.split(r"[^a-z0-9]+", hname.lower()):
+        if tok.rstrip("0123456789") in windows_words or tok.startswith("win"):
+            return "windows"
+    return "linux"
+
+
 def build_host_entry(ip, port, user, password, whitelist, domain=""):
     """Build a host dictionary for nest.yaml."""
     entry = {
@@ -364,7 +390,7 @@ def main():
                 continue
 
             # Detect default OS based on name convention or prompt
-            default_os = "windows" if any(w in hname.lower() for w in ["win", "dc", "ad", "exchange", "sql"]) else "linux"
+            default_os = guess_os(hname)
             os_type = prompt(f"Operating System for {hname} (l=Linux, w=Windows)", default=default_os[0])
             is_win = os_type.lower().startswith("w")
 
@@ -419,6 +445,7 @@ def main():
         print_ui("[-] Aborted. nest.yaml was not modified.")
         sys.exit(0)
 
+    existing_all_vars = load_existing_all_vars(nest_path)
     jumpbox_become_exe = detect_classic_sudo()
     if jumpbox_become_exe:
         print_ui(f"[*] This jumpbox uses sudo-rs; Ansible will use {jumpbox_become_exe} for local become.")
@@ -437,6 +464,8 @@ def main():
 
     nest_data = {
         "all": {
+            # Keep the saved A/N choices (scoring accounts stay "never") and the rotation round
+            **({"vars": existing_all_vars} if existing_all_vars else {}),
             "children": {
                 "windows": {
                     "hosts": windows_hosts,
@@ -525,5 +554,56 @@ def main():
         print_ui("=======================================================================")
 
 
+def change_seed():
+    """./lay_egg.sh --seed: replace only seed_val in nest.yaml, for every group that has one."""
+    if not has_terminal():
+        sys.stderr.write("[-] lay_egg needs an interactive terminal. Run ./lay_egg.sh --seed directly in your shell.\n")
+        sys.exit(3)
+    nest_path = find_repo_root() / "nest.yaml"
+    try:
+        with open(nest_path) as f:
+            data = yaml.safe_load(f) or {}
+    except OSError:
+        data = {}
+    children = (data.get("all") or {}).get("children") if isinstance(data.get("all"), dict) else None
+    groups = [g for g in ("linux", "windows") if isinstance(children, dict) and g in children]
+    if not groups:
+        print_ui(f"[-] {nest_path} has no linux or windows hosts yet. Run ./lay_egg.sh to build it first.")
+        sys.exit(1)
+
+    print_ui("")
+    print_ui("[*] Changing the rotation seed stored in nest.yaml. The Egg Candler, turkey and quail all read it there.")
+    current = load_existing_seed(nest_path)
+    seed_val = prompt_seed(current)
+    if seed_val == current:
+        print_ui("[=] Seed unchanged.")
+        return
+    for g in groups:
+        grp = children[g] if isinstance(children[g], dict) else {}
+        children[g] = grp
+        if not isinstance(grp.get("vars"), dict):
+            grp["vars"] = {}
+        grp["vars"]["seed_val"] = seed_val
+    write_private(nest_path, yaml.dump(data, sort_keys=False, default_flow_style=False))
+    print_ui(f"[✓] Seed updated in {nest_path}.")
+    print_ui("    Move every password to the new seed now:")
+    print_ui("        ./egg_candler.sh")
+    print_ui("        ansible-playbook playbooks/turkey.yml")
+
+
+USAGE = """usage: ./lay_egg.sh [--seed]
+  (no option)  build or rebuild nest.yaml
+  --seed       change only the rotation seed stored in nest.yaml
+"""
+
 if __name__ == "__main__":
-    main()
+    cli = sys.argv[1:]
+    if not cli:
+        main()
+    elif cli == ["--seed"]:
+        change_seed()
+    elif cli[0] in ("-h", "--help"):
+        sys.stdout.write(USAGE)
+    else:
+        sys.stderr.write(f"[-] Unknown option: {' '.join(cli)}\n{USAGE}")
+        sys.exit(2)

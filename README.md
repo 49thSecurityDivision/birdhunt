@@ -35,14 +35,14 @@ Pre-build and air-gap the immutable container so you have **zero** dependency is
 
 # 2. At competition: run playbooks inside the pre-built container
 ./crack_egg.sh ./egg_candler.sh
-./crack_egg.sh playbooks/birdshot.yml -e "seed_val=$SEED candler=false"
+./crack_egg.sh playbooks/birdshot.yml -e candler=false
 ./crack_egg.sh playbooks/snipe.yml
 ```
 
 ### Option B: Bare-Metal Jumpbox Execution (100% Offline Pre-Packaged)
 Everything is pre-packaged in the repo (`wheelhouse/`, `collections/`, `playbooks/files/`). No internet needed:
 ```bash
-chmod +x lay_egg.sh hatch_egg.sh bake_egg.sh crack_egg.sh egg_candler.sh SCRIPTS/*.sh SCRIPTS/*.py
+chmod +x lay_egg.sh hatch_egg.sh bake_egg.sh crack_egg.sh egg_candler.sh peek_nest.sh SCRIPTS/*.sh SCRIPTS/*.py
 sudo ./hatch_egg.sh
 
 # 1. Build your inventory and verify connectivity:
@@ -50,20 +50,24 @@ sudo ./hatch_egg.sh
 
 # 2. Interactive Linux audit (needs your terminal), then the Bird Shot master playbook:
 ./egg_candler.sh
-ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED candler=false"
+ansible-playbook playbooks/birdshot.yml -e candler=false
 #    (or fully unattended, batch-rotating Linux passwords from the seed:
-#     ansible-playbook playbooks/birdshot.yml -e "seed_val=$SEED interactive=false")
+#     ansible-playbook playbooks/birdshot.yml -e interactive=false)
+
+# 3. Reprint every stored credential for team chat at any time:
+./peek_nest.sh
 ```
-> `$SEED` is your team's secret rotation seed. Every auto-generated password is derived from it, so never reuse a seed that has appeared in this repository.
+> The rotation seed is set once by `./lay_egg.sh` and stored in `nest.yaml`; every tool reads it from there (change it with `./lay_egg.sh --seed`). Every auto-generated password is derived from it, so never reuse a seed that has appeared in this repository.
 
 ### Execution Commands (Bare-Metal or via `./crack_egg.sh`)
 | Phase / Objective | Obfuscated Playbook | Bare-Metal Command | Containerized Command |
 | :--- | :--- | :--- | :--- |
-| **All-in-One Execution** | `birdshot.yml` | `ansible-playbook playbooks/birdshot.yml -e "seed_val=..."` | `./crack_egg.sh playbooks/birdshot.yml -e "seed_val=..."` |
+| **All-in-One Execution** | `birdshot.yml` | `ansible-playbook playbooks/birdshot.yml -e candler=false` | `./crack_egg.sh playbooks/birdshot.yml -e candler=false` |
 | **Phase 1: Network Map** | `snipe.yml` | `ansible-playbook playbooks/snipe.yml` | `./crack_egg.sh playbooks/snipe.yml` |
-| **Phase 2A: Linux Audit & Passwords** | `quail.yml` | `./egg_candler.sh`, then `ansible-playbook playbooks/quail.yml -e "seed_val=... candler=false"` | `./crack_egg.sh ./egg_candler.sh`, then `./crack_egg.sh playbooks/quail.yml -e "seed_val=... candler=false"` |
+| **Phase 2A: Linux Audit & Passwords** | `quail.yml` | `./egg_candler.sh`, then `ansible-playbook playbooks/quail.yml -e candler=false` | `./crack_egg.sh ./egg_candler.sh`, then `./crack_egg.sh playbooks/quail.yml -e candler=false` |
 | **Interactive Linux Auditor** | `candled_egg.py` | `./egg_candler.sh` | `./crack_egg.sh ./egg_candler.sh` |
-| **Phase 2B: Windows & AD Passwords** | `turkey.yml` | `ansible-playbook playbooks/turkey.yml -e "seed_val=..."` | `./crack_egg.sh playbooks/turkey.yml -e "seed_val=..."` |
+| **Phase 2B: Windows & AD Passwords** | `turkey.yml` | `ansible-playbook playbooks/turkey.yml` | `./crack_egg.sh playbooks/turkey.yml` |
+| **Credential Printout** | `peek_nest.py` | `./peek_nest.sh [host [user]]` | `./crack_egg.sh ./peek_nest.sh` |
 | **Phase 3A: Windows Tools** | `partridge.yml` | `ansible-playbook playbooks/partridge.yml` | `./crack_egg.sh playbooks/partridge.yml` |
 | **Phase 3B: Linux Tools** | `pheasant.yml` | `ansible-playbook playbooks/pheasant.yml` | `./crack_egg.sh playbooks/pheasant.yml` |
 | **Phase 4: Wazuh SIEM & Sysmon** | `guineafowl.yml` | `ansible-playbook playbooks/guineafowl.yml` | `./crack_egg.sh playbooks/guineafowl.yml` |

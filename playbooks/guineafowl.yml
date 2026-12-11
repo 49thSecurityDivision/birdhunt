@@ -1,21 +1,27 @@
 ---
 # =============================================================================
-# OFFLINE-CAPABLE WAZUH DEPLOYMENT
+# WAZUH SIEM & SYSMON DEPLOYMENT (GUINEAFOWL)
 #
-# Agents have NO internet. All artifacts are pulled onto the jumpbox once
-# (Play 2), then pushed to each host over the existing SSH/WinRM connection
-# (Plays 3 & 4) — the agents never reach the internet.
+# Agents and Sysmon have NO internet: their packages are staged on the jumpbox
+# (Play 2) and pushed to each host over the existing SSH/WinRM connection
+# (Plays 3 & 4). Populate playbooks/files/ while the jumpbox has internet.
 #
-# Play 2 downloads with force:false, so once playbooks/files/ is populated it
-# makes no network calls and the whole run works on a fully air-gapped jumpbox.
-# Populate files/ while the jumpbox has internet (during setup).
+# The manager (Play 1) is different. The all-in-one installer downloads the
+# indexer, manager and dashboard from packages.wazuh.com, needs ~4 GB RAM and
+# 2 CPU cores, and runs 10-20 minutes. A 10-second preflight checks all of that
+# first. If anything is missing, the manager is skipped with one clear alert,
+# Sysmon still goes to every Windows host, and the agents are skipped.
+#
+#   ansible-playbook playbooks/guineafowl.yml                          # manager on this jumpbox + agents + Sysmon
+#   ansible-playbook playbooks/guineafowl.yml -e wazuh_manager_ip=IP   # team already runs a manager: no install here
+#   ansible-playbook playbooks/guineafowl.yml -e deploy_agents=false   # Sysmon only
 #
 # Agent version must be <= manager version. Check the manager with
 # `/var/ossec/bin/wazuh-control info`; set wazuh_agent_version to match.
 # =============================================================================
 
 # =============================================================================
-# PLAY 1: DEPLOY WAZUH MANAGER, INDEXER & DASHBOARD ON JUMPBOX (LOCALHOST)
+# PLAY 1: WAZUH MANAGER, INDEXER & DASHBOARD ON THE JUMPBOX (LOCALHOST)
 # =============================================================================
 - name: Deploy Wazuh Manager Stack on Jumpbox
   hosts: localhost
@@ -24,8 +30,27 @@
   gather_facts: true
   vars:
     wazuh_version: "4.9"
+    # Give become tasks the operator's proxy settings (sudo drops them), so the installer's
+    # downloads go out the same way the operator's shell does
+    gf_proxy_env:
+      http_proxy: "{{ lookup('ansible.builtin.env', 'http_proxy') | default('', true) }}"
+      https_proxy: "{{ lookup('ansible.builtin.env', 'https_proxy') | default('', true) }}"
+      HTTP_PROXY: "{{ lookup('ansible.builtin.env', 'HTTP_PROXY') | default('', true) }}"
+      HTTPS_PROXY: "{{ lookup('ansible.builtin.env', 'HTTPS_PROXY') | default('', true) }}"
+      no_proxy: "{{ lookup('ansible.builtin.env', 'no_proxy') | default('', true) }}"
 
   tasks:
+    - name: Decide whether to install a Wazuh manager on this jumpbox
+      ansible.builtin.set_fact:
+        # -e wazuh_manager_ip=IP means the team already runs a manager there: no install here
+        gf_install_manager: "{{ (install_manager | bool) if install_manager is defined else (wazuh_manager_ip is not defined) }}"
+        gf_manager_problems: []
+
+    - name: Note - using the team's existing Wazuh manager
+      ansible.builtin.debug:
+        msg: "Using the Wazuh manager at {{ wazuh_manager_ip }}: nothing is installed on this jumpbox; agents enroll with that manager."
+      when: not (gf_install_manager | bool)
+
     - name: Detect sudo-rs on the jumpbox (Ansible cannot answer its password prompt)
       ansible.builtin.shell: |
         if sudo --version 2>/dev/null | head -n 1 | grep -qi 'sudo-rs' && [ -x /usr/bin/sudo.ws ]; then
@@ -52,10 +77,14 @@
         gf_target_ips: "{{ ((groups['linux'] | default([])) + (groups['windows'] | default([]))) | map('extract', hostvars, 'ansible_host') | map('default', '') | select | list }}"
       register: detected_ip
       changed_when: false
+      when: gf_install_manager | bool
 
     - name: Set Wazuh Manager IP fact globally
       ansible.builtin.set_fact:
-        resolved_manager_ip: "{{ wazuh_manager_ip | default((detected_ip.stdout | trim) if (detected_ip.stdout | trim | length > 0) else ansible_facts['default_ipv4']['address']) }}"
+        resolved_manager_ip: >-
+          {{ wazuh_manager_ip if wazuh_manager_ip is defined
+             else (detected_ip.stdout | trim) if (detected_ip.stdout | default('') | trim | length > 0)
+             else ((ansible_facts['default_ipv4'] | default({})).get('address') | default('127.0.0.1', true)) }}
 
     - name: Display target Wazuh Manager IP
       ansible.builtin.debug:
@@ -70,13 +99,16 @@
       ignore_errors: true
       ignore_unreachable: true
       register: jumpbox_become_test
+      when: gf_install_manager | bool
 
     - name: Prompt for Jumpbox sudo password if needed
       ansible.builtin.pause:
         prompt: "Enter Jumpbox local sudo password for Wazuh installation (leave empty to skip prompt)"
         echo: false
       register: jumpbox_sudo_prompt
-      when: (jumpbox_become_test.failed | default(false)) or (jumpbox_become_test.unreachable | default(false))
+      when:
+        - gf_install_manager | bool
+        - (jumpbox_become_test.failed | default(false)) or (jumpbox_become_test.unreachable | default(false))
 
     - name: Set Jumpbox become password in memory
       ansible.builtin.set_fact:
@@ -92,12 +124,61 @@
       register: manager_status
       failed_when: false
       changed_when: false
+      when: gf_install_manager | bool
+
+    # -------------------------------------------------------------------------
+    # PREFLIGHT (about 10 seconds): only start a 10-20 minute install that can work
+    # -------------------------------------------------------------------------
+    - name: Preflight - can the Wazuh manager install work on this jumpbox?
+      when:
+        - gf_install_manager | bool
+        - (manager_status.rc | default(1)) != 0
+      block:
+        - name: Preflight - look for software-properties-common (Debian 13 dropped it; this installer lists it)
+          ansible.builtin.command: apt-cache policy software-properties-common
+          register: gf_spc
+          changed_when: false
+          failed_when: false
+          timeout: 10
+          when: ansible_facts['os_family'] == 'Debian'
+
+        - name: Preflight - reach packages.wazuh.com (the all-in-one install downloads the whole stack from it)
+          ansible.builtin.uri:
+            url: "https://packages.wazuh.com/{{ wazuh_version }}/wazuh-install.sh"
+            method: HEAD
+            timeout: 8
+          register: gf_net
+          failed_when: false
+          environment: "{{ gf_proxy_env }}"
+
+        - name: Preflight - collect anything that would make the install fail
+          ansible.builtin.set_fact:
+            gf_no_spc: "{{ ansible_facts['os_family'] == 'Debian' and ('Candidate: (none)' in (gf_spc.stdout | default('')) or (gf_spc.stdout | default('') | trim | length) == 0) }}"
+            gf_manager_problems: >-
+              {{
+                (['not enough memory: ' ~ ansible_facts['memtotal_mb'] ~ ' MB (the manager needs about 4 GB)']
+                   if (ansible_facts['memtotal_mb'] | default(0) | int) < 3500 else [])
+                + (['only ' ~ (ansible_facts['processor_vcpus'] | default(1)) ~ ' CPU core (the manager needs 2)']
+                   if (ansible_facts['processor_vcpus'] | default(1) | int) < 2 else [])
+                + (['cannot reach packages.wazuh.com (' ~ (gf_net.msg | default('no answer')) ~ ')']
+                   if (gf_net.status | default(-1) | int) not in [200, 301, 302] else [])
+              }}
+
+        - name: Preflight - result
+          ansible.builtin.debug:
+            msg: >-
+              {{ 'Preflight passed: ' ~ ansible_facts['memtotal_mb'] ~ ' MB RAM, '
+                 ~ (ansible_facts['processor_vcpus'] | default(1)) ~ ' cores, packages.wazuh.com reachable.'
+                 if (gf_manager_problems | length) == 0 else 'Preflight FAILED: ' ~ (gf_manager_problems | join('; ')) }}
 
     - name: Check if staged offline wazuh-install.sh exists
       ansible.builtin.stat:
         path: "{{ playbook_dir }}/files/wazuh-install.sh"
       register: staged_wazuh_installer
-      when: manager_status.rc != 0
+      when:
+        - gf_install_manager | bool
+        - (manager_status.rc | default(1)) != 0
+        - (gf_manager_problems | length) == 0
 
     - name: Copy staged offline Wazuh 4.9 Installation Assistant
       ansible.builtin.copy:
@@ -106,7 +187,9 @@
         mode: "0755"
       become: true
       when:
-        - manager_status.rc != 0
+        - gf_install_manager | bool
+        - (manager_status.rc | default(1)) != 0
+        - (gf_manager_problems | length) == 0
         - staged_wazuh_installer.stat.exists | default(false)
 
     - name: Download Wazuh 4.9 All-in-One Installation Assistant (online fallback)
@@ -116,9 +199,26 @@
         mode: "0755"
       become: true
       timeout: 20
+      environment: "{{ gf_proxy_env }}"
       when:
-        - manager_status.rc != 0
+        - gf_install_manager | bool
+        - (manager_status.rc | default(1)) != 0
+        - (gf_manager_problems | length) == 0
         - not (staged_wazuh_installer.stat.exists | default(false))
+
+    # The installer only lists software-properties-common (it never calls add-apt-repository),
+    # and Debian 13 no longer ships it: that one line is what aborted the install in the exam
+    - name: Drop the unneeded software-properties-common dependency from the installer copy
+      ansible.builtin.replace:
+        path: /tmp/wazuh-install.sh
+        regexp: '^(readonly wazuh_apt_dependencies=\(.*?) software-properties-common( .*\))$'
+        replace: '\1\2'
+      become: true
+      when:
+        - gf_install_manager | bool
+        - (manager_status.rc | default(1)) != 0
+        - (gf_manager_problems | length) == 0
+        - gf_no_spc | default(false) | bool
 
     - name: Note - the Wazuh install runs for a long time without output
       ansible.builtin.debug:
@@ -126,16 +226,38 @@
           Installing the Wazuh manager, indexer and dashboard. This usually takes 10-20 minutes and
           shows nothing here until it finishes (it needs 2+ CPU cores and ~4 GB RAM).
           Follow it from another terminal: sudo tail -f /var/log/wazuh-install.log
-      when: manager_status.rc != 0
+      when:
+        - gf_install_manager | bool
+        - (manager_status.rc | default(1)) != 0
+        - (gf_manager_problems | length) == 0
 
-    - name: Run Wazuh All-in-One Installer (Manager, Indexer, Dashboard)
-      ansible.builtin.command: bash /tmp/wazuh-install.sh -a -i
-      args:
-        chdir: /tmp
-      become: true
-      timeout: 0
-      register: wazuh_install_out
-      when: manager_status.rc != 0
+    - name: Install the Wazuh manager (a failure here no longer stops Sysmon)
+      when:
+        - gf_install_manager | bool
+        - (manager_status.rc | default(1)) != 0
+        - (gf_manager_problems | length) == 0
+      block:
+        - name: Run Wazuh All-in-One Installer (Manager, Indexer, Dashboard)
+          ansible.builtin.command: bash /tmp/wazuh-install.sh -a -i
+          args:
+            chdir: /tmp
+          become: true
+          timeout: 0
+          register: wazuh_install_out
+          environment: "{{ gf_proxy_env }}"
+      rescue:
+        - name: Record why the Wazuh installer failed
+          ansible.builtin.set_fact:
+            gf_manager_problems: >-
+              {{ ['the installer stopped: ' ~ (((wazuh_install_out.stdout_lines | default([])) | select('search', 'ERROR') | list | last)
+                   | default(wazuh_install_out.msg | default('see /var/log/wazuh-install.log'), true))] }}
+
+    - name: Decide whether the agents have a manager to enroll with
+      ansible.builtin.set_fact:
+        gf_manager_ready: >-
+          {{ (not (gf_install_manager | bool))
+             or ((manager_status.rc | default(1)) == 0)
+             or ((gf_manager_problems | length) == 0) }}
 
     - name: Extract and save Wazuh Dashboard credentials to ~/BirdHunt/wazuh_credentials.txt
       # Runs whenever the file is missing - also after an earlier or interrupted install, or in a
@@ -156,6 +278,7 @@
       changed_when: "'extracted' in (wazuh_cred_extract.stdout | default(''))"
       failed_when: false
       ignore_errors: true
+      when: gf_install_manager | bool
 
     - name: Sync Wazuh Dashboard admin password to nest.yaml if present
       ansible.builtin.shell: |
@@ -188,6 +311,7 @@
       changed_when: false
       failed_when: false
       no_log: true
+      when: gf_install_manager | bool
 
     - name: Ensure Wazuh Manager service is enabled and started
       ansible.builtin.service:
@@ -195,6 +319,9 @@
         state: started
         enabled: true
       become: true
+      when:
+        - gf_install_manager | bool
+        - gf_manager_ready | bool
 
     - name: Allow Wazuh Agent and Dashboard ports through UFW (if UFW is active)
       ansible.builtin.shell: |
@@ -206,6 +333,26 @@
         fi
       become: true
       changed_when: false
+      when:
+        - gf_install_manager | bool
+        - gf_manager_ready | bool
+
+    - name: ALERT - Wazuh manager NOT installed on this jumpbox
+      ansible.builtin.debug:
+        msg: |
+          =====================================================================
+          [!] WAZUH MANAGER NOT INSTALLED ON THIS JUMPBOX:
+          {% for p in gf_manager_problems %}
+            • {{ p }}
+          {% endfor %}
+          Sysmon still goes to the Windows hosts in this run. The Wazuh agents are
+          skipped: they need a manager to enroll with.
+          If the team already runs a Wazuh manager, point the agents at it:
+              ansible-playbook playbooks/guineafowl.yml -e wazuh_manager_ip=<manager IP>
+          =====================================================================
+      when:
+        - gf_install_manager | bool
+        - not (gf_manager_ready | bool)
 
 # =============================================================================
 # PLAY 2: STAGE AGENT ARTIFACTS ON THE JUMPBOX (runs on the jumpbox itself)
@@ -287,6 +434,12 @@
       ignore_errors: true
 
   tasks:
+    - name: Skip the Linux agents (no manager to enroll with, or -e deploy_agents=false)
+      ansible.builtin.meta: end_play
+      when: >-
+        not (hostvars['localhost']['gf_manager_ready'] | default(false) | bool)
+        or not (deploy_agents | default(true) | bool)
+
     - name: Mark targeted Linux hosts
       ansible.builtin.set_fact:
         guineafowl_lin_targeted: true
@@ -425,6 +578,8 @@
   ignore_unreachable: true
   vars:
     wazuh_manager_ip: "{{ hostvars['localhost']['resolved_manager_ip'] }}"
+    # Sysmon always goes out; the Wazuh agent only when there is a manager to enroll with
+    gf_agents_go: "{{ (hostvars['localhost']['gf_manager_ready'] | default(false) | bool) and (deploy_agents | default(true) | bool) }}"
     wazuh_agent_version: "4.9.0-1"
     files_dir: "{{ playbook_dir }}/files"
 
@@ -501,6 +656,7 @@
           ansible.windows.win_copy:
             src: "{{ files_dir }}/wazuh-agent-{{ wazuh_agent_version }}.msi"
             dest: C:\Tools\wazuh-agent.msi
+          when: gf_agents_go | bool
 
         - name: Install Wazuh Agent MSI
           ansible.windows.win_package:
@@ -508,6 +664,7 @@
             arguments: /q WAZUH_MANAGER="{{ wazuh_manager_ip }}" WAZUH_AGENT_NAME="{{ inventory_hostname }}"
             state: present
           notify: restart wazuh agent
+          when: gf_agents_go | bool
 
         - name: Update ossec.conf for Sysmon ingestion and FIM
           ansible.windows.win_copy:
@@ -554,16 +711,19 @@
                 </localfile>
               </ossec_config>
           notify: restart wazuh agent
+          when: gf_agents_go | bool
 
         - name: Ensure Wazuh Agent service is running and automatic
           ansible.windows.win_service:
             name: Wazuh
             state: started
             start_mode: auto
+          when: gf_agents_go | bool
 
         - name: Mark Windows Wazuh deployment completed
           ansible.builtin.set_fact:
             guineafowl_win_ok: true
+            guineafowl_win_agent: "{{ gf_agents_go | bool }}"
 
       rescue:
         - name: Handle Windows Wazuh timeout or failure gracefully
@@ -609,3 +769,75 @@
               ansible-playbook playbooks/guineafowl.yml --limit "{{ (skipped_gf_lin + skipped_gf_win) | join(',') }}"
           =====================================================================
       when: ((skipped_gf_lin | length) + (skipped_gf_win | length)) > 0
+
+    # A started agent isn't necessarily a connected one (firewall, wrong manager IP, or a
+    # reinstalled host whose name the manager still holds), so ask the manager.
+    - name: List the hosts that got an agent this run
+      ansible.builtin.set_fact:
+        gf_deployed: >-
+          {{
+            (hostvars | dict2items | selectattr('value.guineafowl_lin_ok', 'defined') | map(attribute='key') | list)
+            + (hostvars | dict2items | selectattr('value.guineafowl_win_agent', 'defined')
+               | selectattr('value.guineafowl_win_agent') | map(attribute='key') | list)
+          }}
+        gf_sysmon_hosts: "{{ hostvars | dict2items | selectattr('value.guineafowl_win_ok', 'defined') | map(attribute='key') | list }}"
+        # agent_control only works where the manager runs, i.e. on this jumpbox
+        gf_local_manager: "{{ (gf_install_manager | default(true) | bool) and (gf_manager_ready | default(false) | bool) }}"
+
+    - name: Wazuh and Sysmon summary
+      ansible.builtin.debug:
+        msg: |-
+          Wazuh manager: {{ ('on this jumpbox (' ~ (resolved_manager_ip | default('?')) ~ ')') if (gf_local_manager | bool)
+                            else ('the team manager at ' ~ resolved_manager_ip) if not (gf_install_manager | default(true) | bool)
+                            else 'NOT available (see the alert above)' }}
+          Wazuh agents deployed: {{ gf_deployed | length }}{{ (' - ' ~ (gf_deployed | join(', '))) if gf_deployed else '' }}
+          Sysmon running on: {{ gf_sysmon_hosts | length }} Windows host(s){{ (' - ' ~ (gf_sysmon_hosts | join(', '))) if gf_sysmon_hosts else '' }}
+
+    - name: Wait for the deployed agents to connect to the Wazuh manager (up to ~90s)
+      ansible.builtin.command: /var/ossec/bin/agent_control -l
+      become: true
+      register: gf_agent_list
+      changed_when: false
+      failed_when: false
+      ignore_errors: true
+      until: >-
+        (gf_agent_list.rc | default(1)) != 0 or
+        (gf_deployed | reject('in', gf_agent_list.stdout | default('') | regex_findall('Name: ([^,]+), IP: [^,]+, Active')) | list | length) == 0
+      retries: 9
+      delay: 10
+      when:
+        - gf_deployed | length > 0
+        - gf_local_manager | bool
+
+    - name: ALERT - Agents installed but not connected to the manager
+      ansible.builtin.debug:
+        msg: |
+          =====================================================================
+          [!] INSTALLED BUT NOT CONNECTED TO THE WAZUH MANAGER: {{ gf_not_connected | join(', ') }}
+          On each host, check the end of /var/ossec/logs/ossec.log, and that it can reach
+          {{ resolved_manager_ip | default('the manager') }} on TCP 1514 and 1515.
+          A host reinstalled under the same name is refused for about an hour; remove the old
+          record first: sudo /var/ossec/bin/manage_agents -l, then manage_agents -r <ID>.
+          =====================================================================
+      vars:
+        gf_not_connected: "{{ gf_deployed | reject('in', gf_agent_list.stdout | default('') | regex_findall('Name: ([^,]+), IP: [^,]+, Active')) | list }}"
+      when:
+        - gf_deployed | length > 0
+        - gf_local_manager | bool
+        - (gf_agent_list.rc | default(1)) == 0
+        - gf_not_connected | length > 0
+
+    - name: Note - agent connections could not be checked
+      ansible.builtin.debug:
+        msg: "Couldn't list agents (this needs sudo on the jumpbox). Check by hand: sudo /var/ossec/bin/agent_control -l"
+      when:
+        - gf_deployed | length > 0
+        - gf_local_manager | bool
+        - (gf_agent_list.rc | default(1)) != 0
+
+    - name: Note - check the agents on the team's manager
+      ansible.builtin.debug:
+        msg: "Agents enroll with the manager at {{ resolved_manager_ip }}. Check them there: dashboard > Agents, or sudo /var/ossec/bin/agent_control -l on that box."
+      when:
+        - gf_deployed | length > 0
+        - not (gf_install_manager | default(true) | bool)

@@ -8,12 +8,14 @@
 #
 # Recent Ansible versions run tasks without access to your terminal, so the Egg Candler
 # usually cannot prompt from inside this playbook. Recommended flow:
-#   ./egg_candler.sh                                                         (interactive)
-#   ansible-playbook playbooks/quail.yml -e "seed_val=$SEED candler=false"   (verify & harden)
+#   ./egg_candler.sh                                        (interactive)
+#   ansible-playbook playbooks/quail.yml -e candler=false   (verify & harden)
 # If the candler cannot prompt, this playbook says so loudly; nothing is rotated.
 #
 # Can be run in automated non-interactive batch mode by passing:
-#   -e "interactive=false" or -e "batch=true" (with seed_val set)
+#   -e "interactive=false" or -e "batch=true"
+# The seed always comes from nest.yaml (seed_val, plus rotation_round); no -e seed_val needed.
+# Batch mode prints every rotated credential at the end, ready for team chat.
 # Enforces preflight reachability, 60s task timeout, auto-skip, and alerts.
 # =============================================================================
 
@@ -58,9 +60,9 @@
           [!] The Egg Candler could not prompt you: Ansible {{ ansible_version.full }} runs tasks without
               access to your terminal, so it made NO changes. Run it directly in your terminal, then verify:
                   ./egg_candler.sh
-                  ansible-playbook playbooks/quail.yml -e "seed_val=$SEED candler=false"
+                  ansible-playbook playbooks/quail.yml -e candler=false
               Or rotate non-interactively from the seed instead:
-                  ansible-playbook playbooks/quail.yml -e "seed_val=$SEED interactive=false"
+                  ansible-playbook playbooks/quail.yml -e interactive=false
       when: candler_no_tty | default(false)
 
     - name: Reload inventory from nest.yaml after interactive updates
@@ -83,6 +85,9 @@
     auto_remediate_backdoors: true
     backup_dir: "/root/birdhunt_backups"
     run_batch_rotation: "{{ not (interactive | default(true) | bool) or (batch | default(false) | bool) or (force_rotate | default(false) | bool) }}"
+    # Same seed as the Egg Candler and turkey: nest.yaml's seed_val, plus "#<round>" once
+    # ./egg_candler.sh --new-round has bumped rotation_round (round 0 = plain seed).
+    birdhunt_seed: "{{ (seed_val | default('') | string) ~ (('#' ~ (rotation_round | int)) if (rotation_round | default(0) | int) > 0 else '') }}"
 
   tasks:
     - name: Mark targeted Linux hosts
@@ -93,9 +98,34 @@
       ansible.builtin.assert:
         that:
           - (seed_val | default('')) != 'CCDC2026SecureSeed!'
-        fail_msg: "seed_val is the example seed published in the BirdHunt repo - anyone could derive these passwords. Pass your team's seed: -e seed_val=..."
+        fail_msg: "seed_val is the example seed published in the BirdHunt repo - anyone could derive these passwords. Set your team's seed with ./lay_egg.sh --seed"
       when: run_batch_rotation | bool
       run_once: true
+
+    - name: Read the seed stored in nest.yaml (one seed source for every tool)
+      ansible.builtin.set_fact:
+        nest_seed: >-
+          {%- set raw = lookup('ansible.builtin.file', inventory_file | default(''), errors='ignore') | default('', true) -%}
+          {%- set inv = raw | from_yaml if (raw | length > 0 and (inventory_file | default('')) is search('\\.ya?ml$')) else {} -%}
+          {%- set inv = inv if inv is mapping else {} -%}
+          {%- set top = inv.get('all') or {} -%}
+          {%- set kids = top.get('children') or {} if top is mapping else {} -%}
+          {%- set grp = (kids.get('linux') or {}) if kids is mapping else {} -%}
+          {%- set gvars = (grp.get('vars') or {}) if grp is mapping else {} -%}
+          {{ (gvars.get('seed_val') if gvars is mapping else '') | default('', true) | string | trim }}
+      when: run_batch_rotation | bool
+      no_log: true
+
+    - name: One seed source - a seed passed with -e must match nest.yaml
+      ansible.builtin.assert:
+        that:
+          - (nest_seed | default('') | length) == 0 or (seed_val | default('') | string) == nest_seed
+        fail_msg: >-
+          The seed_val given with -e differs from the seed stored in nest.yaml, so Linux and
+          Windows would end up on different passwords. Drop -e seed_val (quail reads nest.yaml),
+          or change the seed for every tool with ./lay_egg.sh --seed.
+        quiet: true
+      when: run_batch_rotation | bool
 
     - name: Preflight SSH reachability check
       ansible.builtin.ping:
@@ -240,6 +270,9 @@
             uid_map = {}
             root_uids = []
             root_gids = []
+            stock_root_gids = []
+            # Stock accounts whose primary group is root on Red Hat-family and Alpine systems
+            stock_root_group = {'operator', 'sync', 'shutdown', 'halt'}
             shell_mismatch = []
 
             with open('/etc/passwd', 'r') as f:
@@ -256,8 +289,11 @@
                     if uid == 0 and username != 'root':
                         root_uids.append(username)
 
-                    if gid == 0 and username != 'root':
-                        root_gids.append(username)
+                    if gid == 0 and username != 'root' and uid != 0:
+                        if username in stock_root_group and uid < 100:
+                            stock_root_gids.append(username)
+                        else:
+                            root_gids.append(username)
 
                     uid_map.setdefault(uid, []).append(username)
 
@@ -280,6 +316,7 @@
             report = {
                 'root_uids': root_uids,
                 'root_gids': root_gids,
+                'stock_root_gids': stock_root_gids,
                 'duplicate_uids': dup_uids,
                 'shell_mismatches': shell_mismatch,
                 'all_users': [u['username'] for u in user_entries]
@@ -317,6 +354,13 @@
             - audit_report is defined
             - (audit_report.root_gids | default([]) | length) > 0
 
+        - name: Note - stock accounts in the root group (normal, left alone)
+          ansible.builtin.debug:
+            msg: "NOTE: {{ audit_report.stock_root_gids | join(', ') }} on {{ inventory_hostname }} are in the root group by default on Red Hat / Alpine systems; left alone."
+          when:
+            - audit_report is defined
+            - (audit_report.stock_root_gids | default([]) | length) > 0
+
         - name: ALERT - Duplicate UIDs Found
           ansible.builtin.debug:
             msg: "WARNING: Duplicate UID {{ item.key }} shared by accounts: {{ item.value }}"
@@ -347,14 +391,28 @@
             - item != 'root'
 
         # ---------------------------------------------------------------------
-        # STEP 5: PURGE BLACKLISTED USERS (FROM INVENTORY OR METHOD 2 CHOICES)
+        # STEP 5: KEEP BLACKLISTED USERS LOCKED (FROM INVENTORY OR METHOD 2 CHOICES)
+        # Locks instead of deleting: nothing a service needs disappears, the home directory
+        # stays as evidence, and a blacklisted account red team unlocks is locked again.
         # ---------------------------------------------------------------------
-        - name: Delete blacklisted users from inventory
-          ansible.builtin.user:
-            name: "{{ item }}"
-            state: absent
-            remove: true
+        - name: Lock blacklisted users (password locked, account expired, no login shell)
+          ansible.builtin.shell: |
+            u={{ item | quote }}
+            line=$(awk -F: -v u="$u" '$1==u' /etc/passwd)
+            if [ -z "$line" ]; then echo "absent"; exit 0; fi
+            NL=$(command -v nologin 2>/dev/null || ls /usr/sbin/nologin /sbin/nologin 2>/dev/null | head -n 1)
+            [ -n "$NL" ] || NL=/bin/false
+            pw=$(awk -F: -v u="$u" '$1==u {print $2}' /etc/shadow 2>/dev/null)
+            shell=$(printf '%s\n' "$line" | cut -d: -f7)
+            case "$pw" in '!'*|'*'*) locked=yes ;; *) locked=no ;; esac
+            if [ "$locked" = yes ] && [ "$shell" = "$NL" ]; then echo "already locked"; exit 0; fi
+            if command -v usermod >/dev/null 2>&1; then usermod -L -e 1 -s "$NL" "$u"
+            elif command -v pw >/dev/null 2>&1; then pw lock "$u"; pw usermod "$u" -s "$NL"
+            else passwd -l "$u"; fi
+            echo "locked"
           loop: "{{ blacklist | default([]) }}"
+          register: blacklist_lock
+          changed_when: "'locked' == (blacklist_lock.stdout | default('') | trim)"
           when:
             - item not in (whitelist | default([]))
             - item != 'root'
@@ -370,7 +428,7 @@
                 {%- set r = {} -%}
                 {%- for u in (user_passwords | default({})).keys() | list | union(['root']) -%}
                   {%- if u not in (blacklist | default([])) and u not in (no_rotate | default([])) and u not in (whitelist | default([])) -%}
-                    {%- set _ = r.update({u: (((u ~ inventory_hostname ~ seed_val) | hash('sha256'))[:20] ~ 'B@LL5')}) -%}
+                    {%- set _ = r.update({u: (((u ~ inventory_hostname ~ birdhunt_seed) | hash('sha256'))[:20] ~ 'B@LL5')}) -%}
                   {%- endif -%}
                 {%- endfor -%}
                 {{ r }}
@@ -480,8 +538,29 @@
       when: (lin_sync_payload.hosts | length) > 0
       no_log: true
 
+    - name: Build the credential printout (Batch Mode)
+      ansible.builtin.set_fact:
+        quail_cred_text: |-
+          {% for h, entry in (lin_sync_payload.hosts | default({})).items() %}
+          {% set ip = hostvars[h].ansible_host | default('') %}
+          {{ h }}{{ (' (' ~ ip ~ ')') if ip else '' }}
+          {% for u, p in (entry.user_passwords | default({}) | dictsort) %}
+            {{ '%-24s %s' | format(u, p) }}
+          {% endfor %}
+          {% endfor %}
+      no_log: true
+
     - name: Reload inventory from nest.yaml
       ansible.builtin.meta: refresh_inventory
+
+    - name: NEW LINUX CREDENTIALS - copy to team chat
+      ansible.builtin.debug:
+        msg: |-
+          ========================= NEW LINUX CREDENTIALS =========================
+          {{ quail_cred_text | trim }}
+          =========================================================================
+          Also saved to nest.yaml. Reprint any time: ./peek_nest.sh
+      when: (quail_cred_text | default('') | trim | length) > 0
 
     - name: Evaluate completed vs skipped Linux hosts
       ansible.builtin.set_fact:
@@ -515,8 +594,8 @@
           The interactive Egg Candler could not prompt you (Ansible runs tasks
           without your terminal), so it changed nothing. Do one of these now:
               ./egg_candler.sh
-              ansible-playbook playbooks/quail.yml -e "seed_val=$SEED candler=false"
+              ansible-playbook playbooks/quail.yml -e candler=false
           or rotate non-interactively from the seed:
-              ansible-playbook playbooks/quail.yml -e "seed_val=$SEED interactive=false"
+              ansible-playbook playbooks/quail.yml -e interactive=false
           =====================================================================
       when: candler_no_tty | default(false)

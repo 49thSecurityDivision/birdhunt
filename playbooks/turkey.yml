@@ -2,54 +2,106 @@
 # =============================================================================
 # DETERMINISTIC WINDOWS & ACTIVE DIRECTORY PASSWORD ROTATION (TURKEY)
 #
-# Generates high-entropy passwords deterministically based on account name,
-# hostname/domain, and runtime seed_val.
+# Generates high-entropy passwords deterministically from the account name,
+# the hostname/domain and the team seed stored in nest.yaml (seed_val), plus
+# rotation_round once ./egg_candler.sh --new-round has bumped it.
 #   - Domain Controllers: Rotates enabled AD user accounts (skips krbtgt,
 #     machine accounts, SPNs, and whitelist), exports CSV, and syncs nest.yaml.
+#     Only passwords change: every account's flags are recorded before the
+#     rotation and compared after it. Any other change raises an alert and
+#     fails the run once the new passwords are safely saved.
 #   - Member Servers / Workstations: Disables Guest, rotates enabled local
 #     users + Administrator, and syncs nest.yaml.
+#   - Prints every new credential at the end, ready to paste into team chat.
 #   - Enforces preflight reachability, 60s task timeout (10 min for the AD
 #     rotation), auto-skip, and alerts.
+#
+# Usage (the seed comes from nest.yaml; no -e seed_val needed):
+#   ansible-playbook playbooks/turkey.yml
+#   ansible-playbook playbooks/turkey.yml --tags ad              # domain controllers only
+#   ansible-playbook playbooks/turkey.yml --tags local_passwords # member servers only
 # =============================================================================
 
 - name: Deterministic Windows Password Rotation
   hosts: windows
   gather_facts: false
   ignore_unreachable: true
+  # Setup tasks also carry ad / ad_passwords / local_passwords, so --tags ad still finds the DCs.
+  # (Not "always": birdshot.yml --tags map must not touch the Windows hosts.)
+  tags:
+    - passwords
+    - users
+    - windows_passwords
   vars:
     complexity_suffix: "B@LL5"
+    # The seed every BirdHunt tool derives passwords from: nest.yaml's seed_val, plus
+    # "#<round>" once ./egg_candler.sh --new-round has bumped rotation_round.
+    # Round 0 (the default) is the plain seed, so existing passwords stay reproducible.
+    birdhunt_seed: "{{ (seed_val | string) ~ (('#' ~ (rotation_round | int)) if (rotation_round | default(0) | int) > 0 else '') }}"
 
   tasks:
     - name: Mark targeted Windows hosts
       ansible.builtin.set_fact:
         turkey_targeted: true
+      tags: [ad, ad_passwords, local_passwords]
 
-    - name: Ensure seed_val is accessible
+    - name: Read the seed stored in nest.yaml (one seed source for every tool)
+      ansible.builtin.set_fact:
+        nest_seed: >-
+          {%- set raw = lookup('ansible.builtin.file', inventory_file | default(''), errors='ignore') | default('', true) -%}
+          {%- set inv = raw | from_yaml if (raw | length > 0 and (inventory_file | default('')) is search('\\.ya?ml$')) else {} -%}
+          {%- set inv = inv if inv is mapping else {} -%}
+          {%- set top = inv.get('all') or {} -%}
+          {%- set kids = top.get('children') or {} if top is mapping else {} -%}
+          {%- set grp = (kids.get('windows') or {}) if kids is mapping else {} -%}
+          {%- set gvars = (grp.get('vars') or {}) if grp is mapping else {} -%}
+          {{ (gvars.get('seed_val') if gvars is mapping else '') | default('', true) | string | trim }}
+      no_log: true
+      tags: [ad, ad_passwords, local_passwords]
+
+    - name: Ensure a team seed is set in nest.yaml
       ansible.builtin.assert:
         that:
           - seed_val is defined
-          - seed_val | length > 0
+          - (seed_val | string | length) > 0
           # The example seed is published in the BirdHunt repo: anyone could derive these passwords
-          - seed_val != 'CCDC2026SecureSeed!'
-        fail_msg: "seed_val is missing from inventory or runtime flags, or is the public example seed. Pass your team's seed: -e seed_val=..."
+          - (seed_val | string) != 'CCDC2026SecureSeed!'
+        fail_msg: "No usable seed in nest.yaml. Set your team's seed with ./lay_egg.sh --seed (the public example seed is refused)."
+        quiet: true
+      tags: [ad, ad_passwords, local_passwords]
+
+    - name: One seed source - a seed passed with -e must match nest.yaml
+      ansible.builtin.assert:
+        that:
+          - (nest_seed | length) == 0 or (seed_val | string) == nest_seed
+        fail_msg: >-
+          The seed_val given with -e differs from the seed stored in nest.yaml, so Linux and
+          Windows would end up on different passwords. Drop -e seed_val (turkey reads nest.yaml),
+          or change the seed for every tool with ./lay_egg.sh --seed.
+        quiet: true
+      tags: [ad, ad_passwords, local_passwords]
 
     - name: Preflight WinRM reachability check
       ansible.windows.win_ping:
       timeout: 15
       register: win_preflight
       ignore_errors: true
+      tags: [ad, ad_passwords, local_passwords]
 
     - name: Skip unreachable or timed-out Windows hosts immediately
       ansible.builtin.meta: end_host
       when: win_preflight.unreachable | default(false) or win_preflight.failed | default(false)
+      tags: [ad, ad_passwords, local_passwords]
 
     - name: Windows & AD Rotation Execution Block (60s Task Timeout)
       block:
+        # Tagged for both branches so --tags ad / --tags local_passwords still know which hosts are DCs
         - name: Query Windows domain role
           ansible.windows.win_powershell:
             script: |
               (Get-CimInstance -ClassName Win32_ComputerSystem).DomainRole
           register: domain_role_result
+          tags: [ad, ad_passwords, local_passwords]
 
         - name: Evaluate Domain Controller status
           ansible.builtin.set_fact:
@@ -57,6 +109,7 @@
           when:
             - domain_role_result.output is defined
             - domain_role_result.output | length > 0
+          tags: [ad, ad_passwords, local_passwords]
 
         # =====================================================================
         # BRANCH 1: DOMAIN CONTROLLERS (ACTIVE DIRECTORY CREDENTIAL ROTATION)
@@ -83,7 +136,7 @@
                   Import-Module ActiveDirectory
 
                   # Single-quoted so PowerShell takes the seed literally ($, `, " can't change or break it)
-                  $seed = '{{ seed_val | replace("'", "''") }}'
+                  $seed = '{{ birdhunt_seed | replace("'", "''") }}'
                   $suffix = '{{ complexity_suffix | replace("'", "''") }}'
                   $domainObj = Get-ADDomain
                   $domainName = $domainObj.NetBIOSName
@@ -93,12 +146,24 @@
                   $skipAccounts = @('krbtgt', 'Guest', 'DefaultAccount') + $whitelist
 
                   # Find enabled, non-computer, non-machine accounts not in whitelist
-                  $adUsers = Get-ADUser -Filter 'Enabled -eq $true' -Properties SamAccountName, ServicePrincipalNames, PasswordNeverExpires, CannotChangePassword |
+                  $adUsers = @(Get-ADUser -Filter 'Enabled -eq $true' -Properties SamAccountName, ServicePrincipalNames, userAccountControl, PasswordNeverExpires, CannotChangePassword |
                     Where-Object {
                       $_.ObjectClass -ne 'computer' -and
                       $_.SamAccountName -notmatch '\$$' -and
                       $_.SamAccountName -notin $skipAccounts
+                    })
+
+                  # Only the password may change. Record every account's flags first so the
+                  # run can prove nothing else moved (password never expires, cannot change
+                  # password, disabled, password not required ... all live in these two).
+                  $before = @{}
+                  foreach ($u in $adUsers) {
+                    $before[$u.SamAccountName] = [pscustomobject]@{
+                      Uac = [int]$u.userAccountControl
+                      CannotChangePassword = [bool]$u.CannotChangePassword
                     }
+                  }
+                  $neverExpire = @($adUsers | Where-Object { $_.PasswordNeverExpires } | ForEach-Object { $_.SamAccountName })
 
                   $rotated = @()
                   $skipped = @()
@@ -124,7 +189,6 @@
                     try {
                       $secPass = ConvertTo-SecureString $newPass -AsPlainText -Force
                       Set-ADAccountPassword -Identity $uname -NewPassword $secPass -Reset -ErrorAction Stop
-                      Set-ADUser -Identity $uname -PasswordNeverExpires $true -CannotChangePassword $false -ErrorAction Stop
 
                       $rotated += [pscustomobject]@{
                         Username = $uname
@@ -139,12 +203,36 @@
                     }
                   }
 
+                  # Re-read every rotated account and compare its flags with the snapshot.
+                  $sideEffects = @()
+                  foreach ($r in $rotated) {
+                    $b = $before[$r.Username]
+                    try {
+                      $a = Get-ADUser -Identity $r.Username -Properties userAccountControl, CannotChangePassword
+                      if (([int]$a.userAccountControl -ne $b.Uac) -or ([bool]$a.CannotChangePassword -ne $b.CannotChangePassword)) {
+                        $sideEffects += [pscustomobject]@{
+                          Username = $r.Username
+                          Before = ('UAC 0x{0:X}, cannot change password {1}' -f $b.Uac, $b.CannotChangePassword)
+                          After = ('UAC 0x{0:X}, cannot change password {1}' -f [int]$a.userAccountControl, [bool]$a.CannotChangePassword)
+                        }
+                      }
+                    } catch {
+                      $sideEffects += [pscustomobject]@{
+                        Username = $r.Username
+                        Before = ('UAC 0x{0:X}' -f $b.Uac)
+                        After = ('could not re-read the account: ' + $_.Exception.Message)
+                      }
+                    }
+                  }
+
                   [pscustomobject]@{
                     Domain = $domainName
                     RotatedUsers = $rotated
                     SkippedUsers = $skipped
                     TotalRotated = $rotated.Count
                     TotalSkipped = $skipped.Count
+                    NeverExpireUsers = $neverExpire
+                    SideEffects = $sideEffects
                   } | ConvertTo-Json -Depth 4
               # Hundreds of AD users can take longer than the 60s default; a timeout mid-loop
               # would lose the report of which passwords were already changed
@@ -163,9 +251,10 @@
 
             - name: Display Active Directory Rotation Summary
               ansible.builtin.debug:
-                msg: >-
-                  Active Directory ({{ ad_report.Domain }}): Successfully rotated {{ ad_report.TotalRotated }} AD user accounts.
-                  Skipped {{ ad_report.TotalSkipped }} protected / SPN / whitelisted accounts.
+                msg: |-
+                  Active Directory ({{ ad_report.Domain }}): rotated {{ ad_report.TotalRotated }} accounts, skipped {{ ad_report.TotalSkipped }} (protected / SPN / whitelisted / failed).
+                  Other account settings: {{ 'unchanged (checked on every rotated account)' if (ad_report.SideEffects | default([], true) | length) == 0 else 'CHANGED on ' ~ (ad_report.SideEffects | length) ~ ' account(s) - see the alert at the end' }}.
+                  Already set to "password never expires" before this run (turkey leaves it as it was): {{ (ad_report.NeverExpireUsers | default([], true) | length) }}{{ (' - ' ~ (ad_report.NeverExpireUsers | join(', '))) if (ad_report.NeverExpireUsers | default([], true) | length) > 0 else '' }}
               when: ad_report is defined
 
             - name: Save Rotated Active Directory Credentials Log on Jumpbox
@@ -178,6 +267,7 @@
                 dest: "{{ playbook_dir }}/../credentials/ad_credentials_{{ inventory_hostname }}.csv"
                 mode: "0600"
               delegate_to: localhost
+              no_log: true
               when:
                 - ad_report is defined
                 - (ad_report.RotatedUsers | default([])) | length > 0
@@ -221,11 +311,11 @@
                     Select-Object -ExpandProperty Name
               register: discovered_users
 
+            # Only the password is set: win_user leaves every option it isn't given as it was
             - name: Rotate passwords for discovered local accounts
               ansible.windows.win_user:
                 name: "{{ item }}"
-                password: "{{ ((item ~ inventory_hostname ~ seed_val) | hash('sha256')) ~ complexity_suffix }}"
-                password_never_expires: true
+                password: "{{ ((item ~ inventory_hostname ~ birdhunt_seed) | hash('sha256')) ~ complexity_suffix }}"
                 state: present
                 update_password: always
               loop: "{{ discovered_users.output | default([]) }}"
@@ -234,7 +324,7 @@
 
             - name: Precompute new Administrator password
               ansible.builtin.set_fact:
-                new_admin_pass: "{{ (('administrator' ~ inventory_hostname ~ seed_val) | hash('sha256')) ~ complexity_suffix }}"
+                new_admin_pass: "{{ (('administrator' ~ inventory_hostname ~ birdhunt_seed) | hash('sha256')) ~ complexity_suffix }}"
               when: "'administrator' not in (whitelist | default([]) | map('lower') | list)"
               no_log: true
 
@@ -242,7 +332,6 @@
               ansible.windows.win_user:
                 name: administrator
                 password: "{{ new_admin_pass }}"
-                password_never_expires: true
                 state: present
                 update_password: always
               when: new_admin_pass is defined
@@ -256,7 +345,7 @@
                   {%- for item_res in (local_users_res.results | default([])) -%}
                     {%- if not (item_res.failed | default(false)) -%}
                       {%- set u = item_res.item -%}
-                      {%- set _ = d.update({u: ((u ~ inventory_hostname ~ seed_val) | hash('sha256')) ~ complexity_suffix}) -%}
+                      {%- set _ = d.update({u: ((u ~ inventory_hostname ~ birdhunt_seed) | hash('sha256')) ~ complexity_suffix}) -%}
                     {%- endif -%}
                   {%- endfor -%}
                   {%- if new_admin_pass is defined and not (local_admin_res.failed | default(false)) -%}
@@ -279,15 +368,17 @@
         - name: Mark Windows host completed
           ansible.builtin.set_fact:
             turkey_host_ok: true
+          tags: [ad, ad_passwords, local_passwords]
 
       rescue:
         - name: Handle Windows host timeout or failure gracefully
           ansible.builtin.debug:
             msg: "[!] Skipping {{ inventory_hostname }} after timeout or execution error."
+          tags: [ad, ad_passwords, local_passwords]
 
 
 # =============================================================================
-# PLAY 2: SYNC ALL WINDOWS/AD PASSWORDS TO NEST.YAML & REPORT TIMED-OUT HOSTS
+# PLAY 2: SYNC ALL WINDOWS/AD PASSWORDS TO NEST.YAML, PRINT THEM & REPORT
 # =============================================================================
 - name: "Phase 2B: Sync Credentials to nest.yaml & Status Alert"
   hosts: localhost
@@ -342,8 +433,41 @@
       when: (win_sync_payload.hosts | length) > 0
       no_log: true
 
+    - name: Build the credential printout
+      ansible.builtin.set_fact:
+        turkey_cred_text: |-
+          {% for h, entry in (win_sync_payload.hosts | default({})).items() %}
+          {% set ip = hostvars[h].ansible_host | default('') %}
+          {{ h }}{{ (' (' ~ ip ~ ')') if ip else '' }} - {{ ('Active Directory ' ~ entry.ad_domain) if entry.ad_domain is defined else 'local accounts' }}
+          {% for u, p in (entry.user_passwords | default({}) | dictsort) %}
+            {{ '%-24s %s' | format(u, p) }}
+          {% endfor %}
+          {% endfor %}
+      no_log: true
+
+    - name: Collect account changes other than passwords
+      ansible.builtin.set_fact:
+        turkey_side_effects: >-
+          {%- set out = [] -%}
+          {%- for h in (groups['windows'] | default([])) -%}
+            {%- set rep = hostvars[h].ad_report | default({}) -%}
+            {%- for s in ((rep.SideEffects | default([], true)) if rep is mapping else []) -%}
+              {%- set _ = out.append(h ~ ': ' ~ s.Username ~ ' went from ' ~ s.Before ~ ' to ' ~ s.After) -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+
     - name: Reload inventory from nest.yaml
       ansible.builtin.meta: refresh_inventory
+
+    - name: NEW WINDOWS AND AD CREDENTIALS - copy to team chat
+      ansible.builtin.debug:
+        msg: |-
+          ======================= NEW WINDOWS / AD CREDENTIALS =======================
+          {{ turkey_cred_text | trim }}
+          ============================================================================
+          Also saved to nest.yaml and credentials/. Reprint any time: ./peek_nest.sh
+      when: (turkey_cred_text | default('') | trim | length) > 0
 
     - name: Evaluate completed vs skipped Windows hosts
       ansible.builtin.set_fact:
@@ -366,6 +490,24 @@
           These hosts were skipped to keep your team's deployment moving!
           Common fixes: Check WinRM port 5985 is open, or check Administrator password.
           Retry them once fixed:
-              ansible-playbook playbooks/turkey.yml -e "seed_val=YOUR_SEED" --limit "{{ skipped_windows | join(',') }}"
+              ansible-playbook playbooks/turkey.yml --limit "{{ skipped_windows | join(',') }}"
           =====================================================================
       when: (skipped_windows | length) > 0
+
+    - name: ALERT - Account settings changed besides passwords
+      ansible.builtin.debug:
+        msg: |
+          =====================================================================
+          [!] CRITICAL: ACCOUNT SETTINGS CHANGED DURING ROTATION (only passwords should change):
+          {% for line in turkey_side_effects %}
+            • {{ line }}
+          {% endfor %}
+          The new passwords are saved and printed above. Check these accounts by hand
+          (Get-ADUser <name> -Properties userAccountControl, CannotChangePassword).
+          =====================================================================
+      when: (turkey_side_effects | length) > 0
+
+    - name: Fail the run when account settings changed
+      ansible.builtin.fail:
+        msg: "turkey changed settings other than the password on {{ turkey_side_effects | length }} account(s); see the alert above."
+      when: (turkey_side_effects | length) > 0

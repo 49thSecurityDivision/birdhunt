@@ -32,6 +32,7 @@ This repository is pre-packaged to be **100% self-contained and air-gapped**:
 | **Linux Tooling** | **[`playbooks/pheasant.yml`](file:///Users/matt/Desktop/BirdHunt/playbooks/pheasant.yml)** | [Pheasant] Deploy IR tools, `triage.sh`, and `check_integrity.sh` |
 | **SIEM & Telemetry** | **[`playbooks/guineafowl.yml`](file:///Users/matt/Desktop/BirdHunt/playbooks/guineafowl.yml)** | [Guineafowl] Air-gapped Wazuh Manager, Agent & Sysmon |
 | **User Audit Wrapper** | **[`egg_candler.sh`](file:///Users/matt/Desktop/BirdHunt/egg_candler.sh)** | [Egg Candler] Standalone launcher for `SCRIPTS/candled_egg.py` |
+| **Credential Printout** | **`peek_nest.sh`** | [Peek Nest] Prints the passwords stored in `nest.yaml` (all, one host, or one value) for team chat |
 
 ---
 
@@ -55,7 +56,7 @@ Sit down at the Jumpbox terminal and pull down the repository:
 ```bash
 git clone -b matt-kit https://github.com/49thSecurityDivision/birdhunt.git
 cd birdhunt
-chmod +x lay_egg.sh hatch_egg.sh bake_egg.sh crack_egg.sh egg_candler.sh SCRIPTS/*.sh SCRIPTS/*.py
+chmod +x lay_egg.sh hatch_egg.sh bake_egg.sh crack_egg.sh egg_candler.sh peek_nest.sh SCRIPTS/*.sh SCRIPTS/*.py
 ```
 
 ---
@@ -84,6 +85,7 @@ Press **`Y`** (or Enter) to launch the Inventory Wizard immediately.
    - **Default Windows domain** (e.g., `STAR-BARS` or `corp.local` — or leave blank for workgroup/local).
    - Default Windows username (`administrator`), password, WinRM port (`5985`).
    - Competition password rotation `seed_val` (typed hidden and entered twice; the wizard warns if you use the published example seed). `nest.yaml` holds every password, so it is saved readable only by you (mode 600).
+   - This is the **only** place the seed lives: the Egg Candler, `quail.yml` and `turkey.yml` all read it from `nest.yaml`. Change it later with `./lay_egg.sh --seed`. Re-running `./lay_egg.sh` keeps your saved A/N choices and the rotation round.
 2. **Add Hosts** (Interactive Step-by-Step OR Batch Paste):
    - **Interactive Mode (1)**: Prompts for Hostname, IP, OS (`l`/`w`), Port, **Windows Domain** (`none` for standalone/local, or NetBIOS/FQDN like `STAR-BARS`), Username, Password, and Whitelist (scored/protected accounts like `serveradmin`, `scoreuser`).
    - **Batch Paste Mode (2)**: Paste lines formatted as `hostname, ip, os, [password], [whitelist], [domain]`.
@@ -115,22 +117,24 @@ Capture baseline listening sockets and established connections before hardening:
 ```bash
 ansible-playbook playbooks/snipe.yml
 ```
-* Supports Linux (`ss`), BSD appliances (`sockstat`), and Windows (`Get-NetTCPConnection`).
+* Supports Linux (`ss`), BSD appliances (`sockstat`), and Windows (`Get-NetTCPConnection`), and records each host's OS.
 * Automatically skips unreachable/hung hosts (15s preflight, 30s enumeration / 60s task timeout) and prints a summary alert at the end.
-* View the generated topology map on the Jumpbox:
+* Writes to `network-maps/`:
+  * **`inventory-<time>.md` / `.csv`**: asset inventory (host, IP, OS, role guess, services, who connects to whom, connections to addresses outside the inventory). It is written first, so it exists even if the drawing fails: hand it in for an asset-inventory inject.
+  * `network-<time>.json`: everything collected.
+  * `network-<time>.png` / `.svg`: the map, drawn last.
+* Open the newest map on the jumpbox desktop:
   ```bash
-  ls -lh network-maps/
-  xdg-open network-maps/network-*.png 2>/dev/null || open network-maps/network-*.png
+  xdg-open "$(ls -t network-maps/network-*.png | head -n 1)"
   ```
 
 ---
 
 ### Minute 0:08 – 0:11 | Phase 2: Credential Lockdown & Backdoor Eradication
 
-Set your match seed in your shell:
-```bash
-SEED="YourTeamSecretSeed!"
-```
+The seed comes from `nest.yaml` (set by `./lay_egg.sh`). There is nothing to set in your shell and no `-e seed_val` to pass: a `-e seed_val` that differs from `nest.yaml` is refused, so Linux and Windows can't end up on different seeds.
+
+Both rotation tools print every new credential at the end, one block per host, ready to paste into team chat. Reprint them any time with `./peek_nest.sh` (all hosts), `./peek_nest.sh <host>`, or `./peek_nest.sh <host> <user>` (just the password).
 
 #### Step 2A: Linux User Audit & Lockdown ([`quail.yml`](file:///Users/matt/Desktop/BirdHunt/playbooks/quail.yml))
 *(Tip: If you have a FreeBSD/pfSense router like `routooine` in the `linux` group, skip it or audit it separately with `--limit 'linux,!routooine'`)*
@@ -139,34 +143,46 @@ SEED="YourTeamSecretSeed!"
 # 1. Interactive Egg Candler audit (Method 2) - run it directly, it needs your terminal:
 ./egg_candler.sh
 # 2. Verification, safety backups & lockdown (the candler step is already done):
-ansible-playbook playbooks/quail.yml -e "seed_val=${SEED} candler=false"
+ansible-playbook playbooks/quail.yml -e candler=false
 ```
 > **Why two commands?** ansible-core 2.19+ runs playbook tasks without access to your terminal, so the candler can't prompt from inside `quail.yml`. If you run `quail.yml` without `candler=false`, it notices, changes nothing, and ends with a **CRITICAL OPERATOR ALERT** saying Linux passwords were **not** rotated.
 
 * **Egg Candler (Interactive Audit):**
-  * Uses `seed_val` from `nest.yaml` (set by `lay_egg.sh`), or `SEED_VAL` if you export it, and asks if neither is set.
-  * Connects over SSH to each Linux box and flags rogue UID 0 / GID 0 accounts and unshadowed passwords.
-  * Prompts for every active account:
-    `[r=rotate, A=always rotate, h=always for host, i=ignore, N=never rotate (blacklist), X=never rotate for host, d=delete]`
-  * Pressing **Enter** at the password prompt auto-generates `SHA256(user + host + SEED)[:20] + "B@LL5"`.
+  * Options:
+    ```bash
+    ./egg_candler.sh --limit wookie,ashla   # only these hosts ('!host' skips one; unknown names are an error)
+    ./egg_candler.sh --check                # what would change; changes nothing, asks nothing
+    ./egg_candler.sh --new-round            # every auto-generated password changes (e.g. after a compromise)
+    ```
+    After `--new-round`, run `ansible-playbook playbooks/turkey.yml` so Windows and AD move to the new round too.
+  * Connects over SSH to each Linux box and flags rogue UID 0 / GID 0 accounts and unshadowed passwords. Stock accounts in the root group (`operator`, `sync`, `shutdown`, `halt` on Red Hat / Alpine) are only noted.
+  * Accounts on the host's `whitelist` in `nest.yaml` (scoring accounts) are never rotated and never prompted.
+  * Asks once per account and remembers **A** and **N** for every host:
+    `[r=rotate, A=always rotate, h=always for host, i=ignore, N=never rotate, X=never for host, l=lock, d=delete]`
+    * **A** / **h** auto-generate `SHA256(user + host + seed)[:20] + "B@LL5"` with no further prompts. **r** lets you type a password (Enter = auto-generate).
+    * **l** locks the account: password locked, account expired, login shell `nologin`. **d** (delete, home directory kept) is offered only for regular accounts (UID 1000+, home not `/` or `/root`).
+  * Skips any account whose password is already the one it would set, so a re-run reports `unchanged` and leaves `/etc/shadow` alone. Each host ends with `rotated N, unchanged M, locked L, deleted D, failed F`.
   * Rotates passwords safely via `usermod -p` / `chpasswd` / `pw` (preserving SELinux context) and updates `nest.yaml` **only** when verified (`rc == 0`).
   * Saves `nest.yaml` after every host, so stopping early (Ctrl-C) keeps the passwords already changed.
 * **Play 2 (Verification & Safety Backups):**
-  * Backs up `/etc/passwd` & `/etc/shadow` to `/root/birdhunt_backups/`, locks remaining rogue UID 0 accounts, and purges `blacklist` users.
-* *(Optional Automated Non-Interactive Batch Mode)*:
+  * Backs up `/etc/passwd` & `/etc/shadow` to `/root/birdhunt_backups/`, locks remaining rogue UID 0 accounts, and keeps `blacklist` users locked (it locks instead of deleting).
+* *(Optional Automated Non-Interactive Batch Mode, prints the rotated credentials at the end)*:
   ```bash
-  ansible-playbook playbooks/quail.yml -e "seed_val=${SEED} interactive=false"
+  ansible-playbook playbooks/quail.yml -e interactive=false
   ```
 
 #### Step 2B: Windows & Active Directory Lockdown ([`turkey.yml`](file:///Users/matt/Desktop/BirdHunt/playbooks/turkey.yml))
 ```bash
-ansible-playbook playbooks/turkey.yml -e "seed_val=${SEED}"
+ansible-playbook playbooks/turkey.yml
 
-# Or target only Active Directory Domain Controllers:
-ansible-playbook playbooks/turkey.yml -e "seed_val=${SEED}" --tags ad
+# Or only the Active Directory Domain Controllers / only the member servers:
+ansible-playbook playbooks/turkey.yml --tags ad
+ansible-playbook playbooks/turkey.yml --tags local_passwords
 ```
 * **Domain Controllers:** Automatically detects DC role, rotates enabled AD users (`SHA256(SamAccountName + NetBIOSDomain + SEED)[:20] + "B@LL5"`), skips `krbtgt` / machine accounts (`*$`) / SPN service accounts / `whitelist`, and exports rotated credentials to **`credentials/ad_credentials_<DC>.csv`** on the Jumpbox.
 * **Member Servers & Workstations:** Disables `Guest` and rotates local enabled users + `Administrator` (`SHA256(user + host + SEED) + "B@LL5"`).
+* **Only passwords change.** turkey no longer sets "password never expires" or "cannot change password". It records every AD account's flags before rotating and compares them afterwards; if anything else changed, it prints a CRITICAL alert and fails the run after the new passwords are saved. It also reports how many accounts already had "password never expires" set, so the team can decide about them.
+* **Credential printout:** every new Windows and AD password is printed at the end, per host, ready for team chat.
 * **Automatic `nest.yaml` Synchronization:** Every rotated password (Active Directory domain users, domain-joined member server `ansible_password`, and local Windows accounts) is automatically written back into [`nest.yaml`](file:///Users/matt/Desktop/BirdHunt/nest.yaml) under `user_passwords:` and `ansible_password:` so subsequent playbooks and `win_ping` commands work seamlessly.
 
 ---
@@ -195,6 +211,13 @@ ansible-playbook playbooks/guineafowl.yml
 ansible-playbook -K playbooks/guineafowl.yml
 ```
 * Deploys Wazuh Manager/Indexer/Dashboard on the Jumpbox (credentials saved to `wazuh_credentials.txt` and synced to `nest.yaml` under `jumpbox`), offline `.deb`/`.rpm`/`.msi` agents, and Sysmon64 with SwiftOnSecurity baseline config. If `ansible_become_password` is omitted from `localhost` in `nest.yaml` and `-K` is not passed, it prompts once interactively for the Jumpbox `sudo` password instead of failing.
+* **The team already runs a Wazuh manager?** Use it instead of installing a second one:
+  ```bash
+  ansible-playbook playbooks/guineafowl.yml -e wazuh_manager_ip=192.168.220.50
+  ansible-playbook playbooks/guineafowl.yml -e deploy_agents=false   # Sysmon only
+  ```
+* **Preflight (about 10 seconds):** before the 10-20 minute manager install, it checks for ~4 GB RAM, 2 CPU cores, and a route to `packages.wazuh.com` (the all-in-one install downloads the whole stack; it is not offline). If a check fails it skips the manager with one alert and still deploys Sysmon; agents are skipped because they need a manager. An installer failure no longer ends the playbook either.
+* **Debian 13 jumpbox:** the bundled installer lists `software-properties-common`, which Debian 13 no longer ships (that aborted the install in the Dec 7 exam). It never uses the package, so guineafowl removes it from its temporary copy of the installer when apt has no candidate for it.
 * **Ubuntu 25.10+ / 26.04 jumpbox:** `sudo` there is `sudo-rs`, whose password prompt Ansible can't answer (become just times out). `guineafowl.yml` and `snipe.yml` switch the jumpbox to the classic `/usr/bin/sudo.ws` automatically, and `lay_egg.sh` records `ansible_become_exe: /usr/bin/sudo.ws` for `localhost` in `nest.yaml`.
 
 ---
@@ -214,16 +237,16 @@ Once `nest.yaml` is populated via `./lay_egg.sh` and verified via ping/`win_ping
 
 ```bash
 ./egg_candler.sh                     # interactive Linux audit first (needs your terminal)
-ansible-playbook playbooks/birdshot.yml -e "seed_val=${SEED} candler=false"
+ansible-playbook playbooks/birdshot.yml -e candler=false
 
 # Or fully unattended (Linux passwords batch-rotated from the seed, no prompts):
-ansible-playbook playbooks/birdshot.yml -e "seed_val=${SEED} interactive=false"
+ansible-playbook playbooks/birdshot.yml -e interactive=false
 ```
 
 Or run specific tagged phases:
 ```bash
 ansible-playbook playbooks/birdshot.yml --tags map
-ansible-playbook playbooks/birdshot.yml --tags passwords -e "seed_val=${SEED} candler=false"
+ansible-playbook playbooks/birdshot.yml --tags passwords -e candler=false
 ansible-playbook playbooks/birdshot.yml --tags tools
 ansible-playbook playbooks/birdshot.yml --tags wazuh
 ```
@@ -233,6 +256,7 @@ ansible-playbook playbooks/birdshot.yml --tags wazuh
 ## Competition Troubleshooting & Contingencies
 
 ### 1. Recalculate Deterministic Passwords Manually
+The stored values are one command away: `./peek_nest.sh <host> <user>`. To recompute one from the seed, use the formulas below. If `./egg_candler.sh --new-round` has been used, replace `YOUR_SEED` with `YOUR_SEED#N`, where N is `rotation_round` under `all.vars` in `nest.yaml`.
 * **Windows Active Directory Account (`deathstar` DC):**
   ```bash
   python3 -c "import hashlib; print(hashlib.sha256(('Administrator' + 'NETBIOS_DOMAIN' + 'YOUR_SEED').encode()).hexdigest()[:20] + 'B@LL5')"
@@ -266,8 +290,9 @@ Restart-Service WinRM
 ### 4. Re-Running Only Skipped / Timed-Out Hosts
 Every phase alerts you at the end if any hosts timed out or failed, printing the exact `--limit` command to re-run just those hosts once fixed:
 ```bash
-ansible-playbook playbooks/quail.yml -e "seed_val=${SEED} candler=false" --limit "host1,host2"
-ansible-playbook playbooks/turkey.yml -e "seed_val=${SEED}" --limit "win1"
+./egg_candler.sh --limit host1,host2
+ansible-playbook playbooks/quail.yml -e candler=false --limit "host1,host2"
+ansible-playbook playbooks/turkey.yml --limit "win1"
 ```
 
 ### 5. Jumpbox `sudo` Times Out in Ansible (Ubuntu 25.10+ / 26.04)

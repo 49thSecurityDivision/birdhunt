@@ -240,8 +240,19 @@ echo "========================================================"
 # Check if nest.yaml is empty or unpopulated
 NEST_FILE="${BASE_DIR}/nest.yaml"
 IS_EMPTY=false
-if [ ! -f "${NEST_FILE}" ] || grep -q "hosts: {}" "${NEST_FILE}" 2>/dev/null; then
+if [ ! -f "${NEST_FILE}" ]; then
     IS_EMPTY=true
+else
+    # Count target hosts in every group but the jumpbox. (A plain "hosts: {}" check called any
+    # Linux-only or Windows-only inventory empty and offered to rebuild it, defaulting to yes.)
+    NEST_HOSTS="$("$PY" -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1])) or {}
+g = (d.get("all") or {}).get("children") or {}
+print(sum(len((v or {}).get("hosts") or {}) for k, v in g.items() if k != "jumpbox"))' "${NEST_FILE}" 2>/dev/null)"
+    case "$NEST_HOSTS" in
+        0) IS_EMPTY=true ;;
+        ''|*[!0-9]*) grep -q "ansible_host:" "${NEST_FILE}" 2>/dev/null || IS_EMPTY=true ;;
+    esac
 fi
 
 if [ "$IS_EMPTY" = true ]; then
